@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence, TypedDict, Unpack, cast, overload
+from typing import Any, Callable, Iterable, Protocol, Sequence, TypedDict, Unpack, cast, overload
 
 from triton import JITFunction, knobs
 
@@ -309,15 +309,27 @@ def _pipeline_cache_key(spec: _DiffSpec) -> tuple[str, str]:
     return key, hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
-def _compose_pipeline_hook(previous_hook: knobs.PipelineStagesHook | None, spec: _DiffSpec) -> knobs.PipelineStagesHook:
+_PipelineStages = dict[str, Callable[..., Any]]
+
+
+class _PipelineStagesHook(Protocol):
+    @overload
+    def __call__(self, /) -> tuple[str, str]: ...
+
+    @overload
+    def __call__(self, backend: object, stages: _PipelineStages, options: Any, language: Any,
+                 capability: Any, /) -> tuple[str, str] | None: ...
+
+
+def _compose_pipeline_hook(previous_hook: _PipelineStagesHook | None, spec: _DiffSpec) -> _PipelineStagesHook:
 
     def autodiff_stages_hook(
-        self: object | None = None,
-        stages: knobs.PipelineStages | None = None,
+        backend: object | None = None,
+        stages: _PipelineStages | None = None,
         options: Any = None,
         language: Any = None,
         capability: Any = None,
-    ) -> tuple[str, str] | None:
+    ) -> tuple[str, str]:
         key, digest = _pipeline_cache_key(spec)
         if stages is None:
             if not all(arg is None for arg in (options, language, capability)):
@@ -330,7 +342,7 @@ def _compose_pipeline_hook(previous_hook: knobs.PipelineStagesHook | None, spec:
             return combined_key, combined_digest
 
         if previous_hook is not None:
-            previous_hook(self, stages, options, language, capability)
+            previous_hook(backend, stages, options, language, capability)
 
         original_ttir = stages.get("ttir")
         if original_ttir is None:
@@ -343,13 +355,15 @@ def _compose_pipeline_hook(previous_hook: knobs.PipelineStagesHook | None, spec:
         stages["ttir"] = custom_ttir
         return key, digest
 
-    return cast(knobs.PipelineStagesHook, autodiff_stages_hook)
+    return autodiff_stages_hook
 
 
 @contextmanager
 def _autodiff_pipeline(spec: _DiffSpec):
     previous_hook = knobs.runtime.add_stages_inspection_hook
-    knobs.runtime.add_stages_inspection_hook = _compose_pipeline_hook(previous_hook, spec)
+    # Triton 3.9 calls this hook with zero or five arguments, but declares four.
+    hook = _compose_pipeline_hook(cast(_PipelineStagesHook | None, previous_hook), spec)
+    knobs.runtime.add_stages_inspection_hook = cast(knobs.PipelineStagesHook, hook)
     try:
         yield
     finally:
@@ -492,12 +506,13 @@ class _AutodiffKernel:
         return runtime_arg_names
 
     def run(self, *args, grid, warmup, **kwargs):
+        from triton.backends.driver import GPUDriver
         from triton.runtime.driver import driver
 
         _load_enzyme()
         compile_args, compile_kwargs, bound_args, flat_args_by_name, arg_names, activities = self._flatten_args(
             args, kwargs)
-        device = driver.active.get_current_device()
+        device = cast(GPUDriver, driver.active).get_current_device()
         # Reuse the same binder as JITFunction.run so arguments specialized to
         # constexpr values are omitted from both Enzyme activities and launch arguments.
         *_, binder = self._kernel.device_caches[device]
@@ -536,7 +551,7 @@ class _AutodiffKernel:
         grid_1 = grid[1] if grid_size > 1 else 1
         grid_2 = grid[2] if grid_size > 2 else 1
 
-        active_driver = cast(Any, driver.active)
+        active_driver = cast(GPUDriver, driver.active)
         device = active_driver.get_current_device()
         stream = active_driver.get_current_stream(device)
         launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
