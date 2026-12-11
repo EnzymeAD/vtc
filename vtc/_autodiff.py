@@ -11,9 +11,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any, Iterable, Sequence, cast
+from typing import Any, Callable, Iterable, Sequence, TypedDict, Unpack, cast, overload
 
-from triton import knobs
+from triton import JITFunction, knobs
 
 __all__ = ["Const", "Duplicated", "autodiff", "fwddiff"]
 
@@ -554,8 +554,33 @@ class _AutodiffKernel:
         return lambda *args, **kwargs: self.run(*args, grid=grid, warmup=False, **kwargs)
 
 
-def autodiff(kernel=None, *, mode: str = _REVERSE_MODE, arg_activities: Iterable[str | None] | None = None,
-             tensor_shape: int | Sequence[int] | None = None, keep_temps: bool = False, pass_pipeline: str | None = None):
+class _DiffOptions(TypedDict, total=False):
+    arg_activities: Iterable[str | None] | None
+    tensor_shape: int | Sequence[int] | None
+    keep_temps: bool
+    pass_pipeline: str | None
+
+
+_KernelDecorator = Callable[[JITFunction[Any]], _AutodiffKernel]
+
+
+@overload
+def autodiff(kernel: JITFunction[Any], *, mode: str = ..., **kwargs: Unpack[_DiffOptions]) -> _AutodiffKernel: ...
+
+
+@overload
+def autodiff(kernel: None = None, *, mode: str = ..., **kwargs: Unpack[_DiffOptions]) -> _KernelDecorator: ...
+
+
+def autodiff(
+    kernel: JITFunction[Any] | None = None,
+    *,
+    mode: str = _REVERSE_MODE,
+    arg_activities: Iterable[str | None] | None = None,
+    tensor_shape: int | Sequence[int] | None = None,
+    keep_temps: bool = False,
+    pass_pipeline: str | None = None,
+) -> _AutodiffKernel | _KernelDecorator:
     """Differentiate a kernel. The default mode is ``ReverseModeCombined``.
 
     Use this function as a decorator or pass a JIT kernel directly.
@@ -571,7 +596,7 @@ def autodiff(kernel=None, *, mode: str = _REVERSE_MODE, arg_activities: Iterable
     fills in the entry, mode and argument activities for each specialization.
     """
 
-    def decorator(fn):
+    def decorator(fn: JITFunction[Any]) -> _AutodiffKernel:
         return _AutodiffKernel(
             fn,
             mode=mode,
@@ -586,7 +611,15 @@ def autodiff(kernel=None, *, mode: str = _REVERSE_MODE, arg_activities: Iterable
     return decorator(kernel)
 
 
-def fwddiff(kernel=None, **kwargs):
+@overload
+def fwddiff(kernel: JITFunction[Any], **kwargs: Unpack[_DiffOptions]) -> _AutodiffKernel: ...
+
+
+@overload
+def fwddiff(kernel: None = None, **kwargs: Unpack[_DiffOptions]) -> _KernelDecorator: ...
+
+
+def fwddiff(kernel: JITFunction[Any] | None = None, **kwargs: Unpack[_DiffOptions]) -> _AutodiffKernel | _KernelDecorator:
     """Differentiate a kernel in ``ForwardMode``.
 
     Use this function as a decorator or pass a JIT kernel directly.
