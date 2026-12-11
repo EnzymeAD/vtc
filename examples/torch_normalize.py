@@ -1,5 +1,7 @@
 """First-order PyTorch AD for x / x.sum() on a small float32 CUDA vector."""
 
+from typing import cast
+
 import torch
 import triton
 import triton.language as tl
@@ -24,7 +26,9 @@ def normalize(x: torch.Tensor) -> torch.Tensor:
         raise ValueError("the one-block example supports 1–4096 elements")
     x = x.contiguous()
     y = torch.empty_like(x)
-    normalize_fwd_kernel[(1,)](x, y, n, BLOCK=triton.next_power_of_2(n))
+    # Triton specializes this host integer as a compile-time kernel argument.
+    block = cast(tl.constexpr, triton.next_power_of_2(n))
+    normalize_fwd_kernel[(1,)](x, y, n, BLOCK=block)
     return y
 
 
@@ -34,9 +38,9 @@ if __name__ == "__main__":
     seed = y.new_tensor([1., 0., 0.])
 
     y.backward(gradient=seed)  # Select y[0] and accumulate its gradient in x.grad.
-    _, pullback = torch.func.vjp(normalize, x)
+    pullback = torch.func.vjp(normalize, x)[1]
     (grad_x,) = pullback(seed)
-    _, tangent_y = torch.func.jvp(normalize, (x,), (seed,))  # Perturb x[0].
+    tangent_y = torch.func.jvp(normalize, (x,), (seed,))[1]  # Perturb x[0].
 
     torch.testing.assert_close(y, x / 6)
     torch.testing.assert_close(grad_x, x.new_tensor([5., -1., -1.]) / 36)

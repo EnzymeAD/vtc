@@ -1,11 +1,12 @@
 """Differentiate an elementwise square on a float32 CUDA tensor."""
 
+from typing import cast
+
 import torch
 import triton
 import triton.language as tl
 
 import vtc
-
 
 @triton.jit
 def square_kernel(x, y, n, BLOCK: tl.constexpr):
@@ -14,56 +15,28 @@ def square_kernel(x, y, n, BLOCK: tl.constexpr):
     tl.store(y + i, value * value, mask=i < n)
 
 
-square_ad = vtc.autodiff(square_kernel)
 BLOCK = 256
 
 
-@torch.library.triton_op("demo::square", mutates_args=())
+@vtc.torch.autograd(jvp=True)
 def square(x: torch.Tensor) -> torch.Tensor:
     x = x.contiguous()
     y = torch.empty_like(x)
     n = x.numel()
-    if n:
-        torch.library.wrap_triton(square_kernel)[(triton.cdiv(n, BLOCK),)](x, y, n, BLOCK=BLOCK)
+    # The mask also handles empty tensors in a single launch.
+    grid = (max(1, triton.cdiv(n, BLOCK)),)
+    square_kernel[grid](x, y, n, BLOCK=cast(tl.constexpr, BLOCK))
     return y
-
-
-@torch.library.custom_op("demo::square_vjp", mutates_args=())
-def square_vjp(x: torch.Tensor, grad_y: torch.Tensor) -> torch.Tensor:
-    x = x.contiguous()
-    grad_x = torch.zeros_like(x)
-    n = x.numel()
-    if n:
-        # Combined reverse needs an output buffer and can consume its seed.
-        y = torch.empty_like(x)
-        seed = grad_y.clone(memory_format=torch.contiguous_format)
-        square_ad[(triton.cdiv(n, BLOCK),)](
-            vtc.Duplicated(x, grad_x), vtc.Duplicated(y, seed), n, BLOCK=BLOCK
-        )
-    return grad_x
-
-
-@square_vjp.register_fake
-def square_vjp_shape(x, grad_y):
-    return torch.empty_like(x, memory_format=torch.contiguous_format)
-
-
-def setup_context(ctx, inputs, output):
-    (x,) = inputs
-    ctx.save_for_backward(x)
-
-
-def backward(ctx, grad_y):
-    (x,) = ctx.saved_tensors
-    return square_vjp(x, grad_y)
-
-
-square.register_autograd(backward, setup_context=setup_context)
 
 
 if __name__ == "__main__":
     x = torch.tensor([1., 2., 3.], device="cuda", requires_grad=True)
     y = square(x)
     y.sum().backward()
+    assert x.grad is not None
+    direction = x.new_tensor([1., 0., -1.])
+    tangent = torch.func.jvp(square, (x,), (direction,))[1]
+    torch.testing.assert_close(tangent, 2 * x * direction)
     print("square(x) =", y.tolist())
     print("x.grad =", x.grad.tolist())
+    print("JVP =", tangent.tolist())
