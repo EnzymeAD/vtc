@@ -16,7 +16,24 @@ def normalize_fwd_kernel(x, y, n, BLOCK: tl.constexpr):
     tl.store(y + i, a / tl.sum(a, axis=0), mask=i < n)
 
 
-@vtc.torch.autograd(jvp=True)
+def normalize_args(inputs, outputs, dinputs, doutputs):
+    x, = inputs
+    n = x.numel()
+    return (vtc.Duplicated(x, dinputs[0]), vtc.Duplicated(outputs[0], doutputs[0]),
+            n, triton.next_power_of_2(n))
+
+
+@vtc.torch.autograd(grid=(1,),
+                    vjp=(vtc.autodiff(normalize_fwd_kernel), normalize_args),
+                    jvp=(vtc.fwddiff(normalize_fwd_kernel), normalize_args))
+def _normalize(x: torch.Tensor) -> torch.Tensor:
+    n = x.numel()
+    y = torch.empty_like(x)
+    block = cast(tl.constexpr, triton.next_power_of_2(n))
+    normalize_fwd_kernel[(1,)](x, y, n, BLOCK=block)
+    return y
+
+
 def normalize(x: torch.Tensor) -> torch.Tensor:
     """Divide a vector by its nonzero sum using a single Triton program."""
     if not x.is_cuda or x.dtype != torch.float32 or x.ndim != 1:
@@ -24,12 +41,7 @@ def normalize(x: torch.Tensor) -> torch.Tensor:
     n = x.numel()
     if not 1 <= n <= 4096:
         raise ValueError("the one-block example supports 1–4096 elements")
-    x = x.contiguous()
-    y = torch.empty_like(x)
-    # Triton specializes this host integer as a compile-time kernel argument.
-    block = cast(tl.constexpr, triton.next_power_of_2(n))
-    normalize_fwd_kernel[(1,)](x, y, n, BLOCK=block)
-    return y
+    return _normalize(x.contiguous())
 
 
 if __name__ == "__main__":

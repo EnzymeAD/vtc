@@ -20,22 +20,50 @@ python -m pip install -e '.[test]'
 
 ## Use with PyTorch
 
-The [normalization example](examples/torch_normalize.py) uses
-`@vtc.torch.autograd(jvp=True)` to differentiate `x / x.sum()` with
-`backward()`, `torch.func.vjp`, and `torch.func.jvp`. Omit `jvp=True` for
+Decorate a functional Python launcher with `@vtc.torch.autograd(grid=..., vjp=..., jvp=...)`.
+The launcher runs normally for the forward pass. Each derivative rule is a
+`(kernel, bind_args)` pair. The binder receives the launcher inputs (including
+scalar defaults), output scratch buffers, input derivative buffers, and output
+derivative buffers as four tuples in PyTorch order. Return arguments in the order
+expected by that rule's kernel. For example, a scalar kernel taking `(t_ptr, x_ptr)`
+can use the same binder for both modes.
+
+```python
+@triton.jit
+def square_kernel(t_ptr, x_ptr):
+    x = tl.load(x_ptr)
+    tl.store(t_ptr, x * x)
+
+
+def square_args(inputs, outputs, dinputs, doutputs):
+    return (vtc.Duplicated(outputs[0], doutputs[0]), vtc.Duplicated(inputs[0], dinputs[0]))
+
+
+@vtc.torch.autograd(grid=(1,), vjp=(vtc.autodiff(square_kernel), square_args),
+                    jvp=(vtc.fwddiff(square_kernel, tensor_shape=(1,)), square_args))
+def square(x):
+    t = torch.empty_like(x)
+    square_kernel[(1,)](t, x)
+    return t
+```
+
+In reverse mode PyTorch supplies the output seeds and VTC returns the accumulated
+input gradients. In forward mode PyTorch supplies the input tangents and VTC
+returns the output tangents. Integer and scalar inputs have `None` derivative
+slots. Use `vtc.Const` for inactive tensor pointers. The grid can be a tuple
+or a callable accepting the launcher's arguments. Omit the JVP rule for
 reverse-only training with `torch.compile(fullgraph=True)`.
 
-Write an ordinary Python launcher that calls `kernel[grid](...)` directly
-and returns its fresh contiguous output buffer. vtc inspects the launcher's
-source at decoration time and matches the returned tensor to a kernel argument
-at call time. The kernel must fully initialize the output and treat its input
-tensors as read-only. PyTorch differentiates input preparation such as `x.contiguous()`.
+Use contiguous, real, read-only tensor inputs on one device. Return a fresh
+contiguous floating-point tensor or a tuple of such tensors, fully initialized
+by the launcher. The rules describe
+the whole decorated function. Put differentiable PyTorch preprocessing outside
+it so PyTorch handles those operations. Pass changing kernel parameters as
+launcher inputs so backward uses their forward-time values.
 
-The [square example](examples/torch_square.py) defines a Triton kernel that
-loads each element, squares it, and stores the result. The
-`@vtc.torch.autograd(jvp=True)` decorator supplies the backward and forward-mode
-rules for the `square` launcher. The example computes the gradient of the sum
-of squares and the JVP along `[1, 0, -1]`.
+The [normalization example](examples/torch_normalize.py) differentiates
+`x / x.sum()`. The [square example](examples/torch_square.py) shows a callable
+grid, a VJP, and a JVP along `[1, 0, -1]`.
 
 ```sh
 python examples/torch_square.py

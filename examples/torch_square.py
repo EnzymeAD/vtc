@@ -18,15 +18,29 @@ def square_kernel(x, y, n, BLOCK: tl.constexpr):
 BLOCK = 256
 
 
-@vtc.torch.autograd(jvp=True)
-def square(x: torch.Tensor) -> torch.Tensor:
-    x = x.contiguous()
+def square_grid(x):
+    return (max(1, triton.cdiv(x.numel(), BLOCK)),)
+
+
+def square_args(inputs, outputs, dinputs, doutputs):
+    x, = inputs
+    return (vtc.Duplicated(x, dinputs[0]), vtc.Duplicated(outputs[0], doutputs[0]),
+            x.numel(), BLOCK)
+
+
+@vtc.torch.autograd(grid=square_grid,
+                    vjp=(vtc.autodiff(square_kernel), square_args),
+                    jvp=(vtc.fwddiff(square_kernel), square_args))
+def _square(x: torch.Tensor) -> torch.Tensor:
     y = torch.empty_like(x)
     n = x.numel()
     # The mask also handles empty tensors in a single launch.
-    grid = (max(1, triton.cdiv(n, BLOCK)),)
-    square_kernel[grid](x, y, n, BLOCK=cast(tl.constexpr, BLOCK))
+    square_kernel[square_grid(x)](x, y, n, BLOCK=cast(tl.constexpr, BLOCK))
     return y
+
+
+def square(x: torch.Tensor) -> torch.Tensor:
+    return _square(x.contiguous())
 
 
 if __name__ == "__main__":
