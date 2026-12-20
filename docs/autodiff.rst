@@ -177,13 +177,17 @@ Installation
 ------------
 
 VTC requires the Triton-enabled Enzyme-JAX build pinned in
-``pyproject.toml``. Follow the Git and Bazel build steps in the README or
-point pip at a directory containing the matching wheel for your Python
-version and platform. Run from the VTC checkout.
+``pyproject.toml``. With Git and Bazel installed, activate your Python
+environment and run from the VTC checkout.
 
 .. code-block:: bash
 
-   python -m pip install --find-links /path/to/wheels .
+   python scripts/install_enzyme.py
+   python -m pip install .
+
+Pass ``--uv`` to the script to install the compiler with uv. If you already
+have the matching wheel, use ``python -m pip install --find-links /path/to/wheels .``
+instead of building it.
 
 vtc calls ``enzyme_ad.jax.enzyme_call.run_pass_pipeline`` to transform the
 TTIR. Enzyme-JAX is loaded when you first use autodiff. The wheel's Python

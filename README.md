@@ -9,32 +9,38 @@ Code using the Triton fork can change
 
 ## Install
 
-VTC requires the exact Triton-enabled `enzyme-ad` build pinned in
-[`pyproject.toml`](pyproject.toml). With the matching wheel for your
-Python version and platform, run this command from the VTC checkout.
+VTC requires the Triton-enabled `enzyme-ad` wheel pinned in
+[`pyproject.toml`](pyproject.toml). To build it, activate your Python
+environment and run these commands from the VTC checkout. Git, Bazel and
+the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/c8a41701ce2fc172d83c8363538f56a6fe2812f4/README.md#building-from-source)
+must already be installed.
 
 ```sh
-python -m pip install --find-links /path/to/wheels -e .
+python scripts/install_enzyme.py
+python -m pip install -e .
+```
+
+For uv, use the Python interpreter in your activated environment.
+
+```sh
+python scripts/install_enzyme.py --uv
+uv pip install -e .
 ```
 
 Use `-e '.[torch]'` to include PyTorch or `-e '.[test]'` for PyTorch and pytest.
+If you have the matching compiler wheel, skip the build and run
+`python -m pip install --find-links /path/to/wheels -e .`.
 
 ### Build the compiler from Git
 
-Enzyme-JAX builds its wheel with Bazel. The staging branch has no pip
-build backend. To reproduce the pinned wheel, check out
+The [installer](scripts/install_enzyme.py) shallow-clones
 [`vim/triton-ad-wheel` at `c8a41701c`](https://github.com/EnzymeAD/Enzyme-JAX/commit/c8a41701ce2fc172d83c8363538f56a6fe2812f4),
 which pins Enzyme [`33b9b8214`](https://github.com/EnzymeAD/Enzyme/commit/33b9b821473a7dfc44d51552a91063f24c1ded8d).
-With the [build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/c8a41701ce2fc172d83c8363538f56a6fe2812f4/README.md#building-from-source)
-installed, run from the VTC checkout.
-
-```sh
-git clone --branch vim/triton-ad-wheel https://github.com/EnzymeAD/Enzyme-JAX.git ../Enzyme-JAX-triton-ad
-git -C ../Enzyme-JAX-triton-ad checkout --detach c8a41701ce2fc172d83c8363538f56a6fe2812f4
-py_version=$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')
-(cd ../Enzyme-JAX-triton-ad && bazel build --repo_env=HERMETIC_PYTHON_VERSION="$py_version" //:wheel)
-python -m pip install --find-links ../Enzyme-JAX-triton-ad/bazel-bin -e .
-```
+It builds `//:wheel` for the running Python and installs the wheel into
+that same environment. The checkout is cached under `$XDG_CACHE_HOME/vtc`
+(default `~/.cache/vtc`). Use `--source-dir PATH` to reuse a clean checkout
+at the pinned commit. Pass extra Bazel flags after `--`, for example
+`python scripts/install_enzyme.py -- --jobs=8`.
 
 ## Use with PyTorch
 
