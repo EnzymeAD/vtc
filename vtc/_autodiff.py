@@ -7,8 +7,9 @@ import hashlib
 import os
 import re
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Callable, Iterable, Protocol, Sequence, TypedDict, Unpack, cast, overload
@@ -20,9 +21,10 @@ __all__ = ["Const", "Duplicated", "autodiff", "fwddiff"]
 _FORWARD_MODE = "ForwardMode"
 _REVERSE_MODE = "ReverseModeCombined"
 _WRAP = "enzyme-wrap{...}"
+_TAPE_LOWERING = ",lower-enzyme-triton,canonicalize"
 _DEFAULT_PIPELINES = {
     _FORWARD_MODE: f"{_WRAP},canonicalize",
-    _REVERSE_MODE: f"{_WRAP},canonicalize,remove-unnecessary-enzyme-ops,canonicalize",
+    _REVERSE_MODE: f"{_WRAP},canonicalize,remove-unnecessary-enzyme-ops,canonicalize{_TAPE_LOWERING}",
 }
 
 
@@ -60,11 +62,10 @@ class _DiffSpec:
 
 def _load_enzyme():
     try:
-        from enzyme_ad.jax import enzyme_call
+        return import_module("enzyme_ad.jax.enzyme_call")
     except ImportError as exc:
         raise RuntimeError("Triton autodiff requires an Enzyme-JAX wheel built with Triton support. "
                            "Install the wheel with 'python -m pip install /path/to/enzyme_ad-*.whl'.") from exc
-    return enzyme_call
 
 
 @functools.cache
@@ -284,7 +285,19 @@ def _run_enzyme(mod, spec: _DiffSpec):
     try:
         _, output = enzyme_call.run_pass_pipeline([], wrapper, pipeline)
     except ValueError as exc:
-        raise RuntimeError(f"Enzyme-JAX failed while differentiating Triton TTIR:\n{exc}") from exc
+        # Older Triton-enabled wheels can still differentiate tape-free kernels.
+        if (spec.mode != _REVERSE_MODE or spec.pass_pipeline is not None
+                or "'lower-enzyme-triton' does not refer to a registered pass" not in str(exc)):
+            # Enzyme-JAX also wraps pass diagnostics in a generic parse error.
+            detail = str(exc).split("Pipeline failed:", 1)[-1].strip()
+            raise RuntimeError(f"Enzyme-JAX failed while differentiating Triton TTIR:\n{detail}") from exc
+        try:
+            _, output = enzyme_call.run_pass_pipeline([], wrapper, pipeline.removesuffix(_TAPE_LOWERING))
+        except ValueError as legacy_error:
+            raise RuntimeError(f"Enzyme-JAX failed while differentiating Triton TTIR:\n{legacy_error}") from legacy_error
+        if "memref.alloc" in output:
+            raise RuntimeError("This reverse kernel requires a tape. Install a Triton-enabled Enzyme-JAX wheel "
+                               "with the lower-enzyme-triton pass.") from exc
 
     diff_name = _derivative_func_name(spec.mode, entry_name)
     diff_func = _make_public(_find_tt_func(output, diff_name))
@@ -368,6 +381,35 @@ def _autodiff_pipeline(spec: _DiffSpec):
         yield
     finally:
         knobs.runtime.add_stages_inspection_hook = previous_hook
+
+
+@contextmanager
+def _scratch_allocator(device: int):
+    # Triton 3.9 exposes set_allocator but no public getter or scoped override.
+    from triton.runtime import _allocation
+
+    allocators = _allocation._allocator
+    if not isinstance(allocators.get(), _allocation.NullAllocator):
+        yield
+        return
+
+    def allocate(size: int, alignment: int, stream: int | None):
+        try:
+            import torch
+        except ImportError as exc:
+            raise RuntimeError("A reverse tape needs PyTorch or an allocator set with triton.set_allocator.") from exc
+        # Allocate on the launch stream for safe reuse by PyTorch's caching allocator.
+        launch = torch.cuda.current_stream(device)
+        if stream is not None and stream != launch.cuda_stream:
+            launch = torch.cuda.ExternalStream(stream, device=device) if stream else torch.cuda.default_stream(device)
+        with torch.cuda.stream(launch):
+            return torch.empty(size, dtype=torch.uint8, device=device)
+
+    token = allocators.set(allocate)
+    try:
+        yield
+    finally:
+        allocators.reset(token)
 
 
 def _flatten_arg(arg: Any, configured_activity: str | None) -> tuple[Any, tuple[Any, ...], str]:
@@ -558,8 +600,10 @@ class _AutodiffKernel:
         launch_args = []
         for name in runtime_arg_names:
             launch_args.extend(flat_args_by_name[name])
-        kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata, launch_metadata,
-                   knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *launch_args)
+        needs_scratch = self._mode == _REVERSE_MODE and getattr(kernel.metadata, "global_scratch_size", 0)
+        with _scratch_allocator(device) if needs_scratch else nullcontext():
+            kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata, launch_metadata,
+                       knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *launch_args)
         return kernel
 
     def warmup(self, *args, grid, **kwargs):

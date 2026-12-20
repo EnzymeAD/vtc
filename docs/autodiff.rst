@@ -118,6 +118,23 @@ It does not need ``tensor_shape``. The argument remains available for forward mo
 The Enzyme-JAX build must include the Triton reverse rules and the
 ``remove-unnecessary-enzyme-ops`` pass. Unsupported operations cause a compilation error.
 
+Loop tapes in reverse mode
+--------------------------
+
+When the pullback needs values from earlier loop iterations, the default
+reverse pipeline uses Enzyme-JAX's ``lower-enzyme-triton`` pass. The pass
+reserves scratch space per Triton program for the loop's constant trip count
+or a proven upper bound. Each program reads only the iterations it executed.
+For example, a loop over ``range(tl.minimum(n, 4))`` that saves one 64-element
+FP32 tile per iteration reserves 1 KiB per program, even if ``n`` is smaller.
+Compilation fails when the pass cannot bound the tape. Older Enzyme-JAX
+wheels can still differentiate kernels that need no tape.
+
+Triton requests scratch at launch. vtc respects an allocator registered with
+``triton.set_allocator``. Otherwise it uses PyTorch on the current device for
+that launch only. Without PyTorch, register a Triton allocator before launch.
+Warming up a kernel does not allocate the tape.
+
 Choosing the AD pass pipeline
 -----------------------------
 
@@ -140,6 +157,13 @@ Supplying an explicit ``pass_pipeline`` replaces the default sequence with the
 custom Enzyme pipeline. The default and custom versions use separate cache
 entries. If a pass reads an external file, include its content hash in the
 filename.
+
+For a custom reverse pipeline that needs a tape, include the lowering and
+cleanup explicitly. The default reverse Enzyme sequence is
+
+.. code-block:: text
+
+   enzyme-wrap{...},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,lower-enzyme-triton,canonicalize
 
 In forward mode the inner Enzyme pipeline is ``enzyme-wrap{...},canonicalize``.
 To run a custom Enzyme pass
