@@ -18,6 +18,16 @@ python -m pip install /path/to/enzyme_ad-*.whl
 python -m pip install -e '.[test]'
 ```
 
+For the benchmark stack, install the matching Triton-enabled wheel and
+select the `staging` extra. It pins the compiler build used for the benchmark
+run, including the Enzyme revision. The wheel is built from
+[`vim/triton-ad-wheel` at `c8a41701c`](https://github.com/EnzymeAD/Enzyme-JAX/commit/c8a41701ce2fc172d83c8363538f56a6fe2812f4)
+with Enzyme [`33b9b8214`](https://github.com/EnzymeAD/Enzyme/commit/33b9b821473a7dfc44d51552a91063f24c1ded8d).
+
+```sh
+python -m pip install /path/to/enzyme_ad-0.0.10+vtc.703c2eaca.33b9b8214-*.whl -e '.[staging,test]'
+```
+
 ## Use with PyTorch
 
 Decorate a functional Python launcher with `@vtc.torch.autograd(grid=..., vjp=..., jvp=...)`.

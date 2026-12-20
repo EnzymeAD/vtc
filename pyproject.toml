@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vtc"
-version = "0.1.0.dev0"
+version = "0.1.0.dev1"
 description = "Automatic differentiation for Triton kernels with EnzymeMLIR"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,6 +13,7 @@ license-files = ["LICENSE"]
 dependencies = ["triton>=3.9,<3.10", "enzyme-ad"]
 
 [project.optional-dependencies]
+staging = ["enzyme-ad==0.0.10+vtc.703c2eaca.33b9b8214"]
 torch = ["torch"]
 test = ["pytest", "torch"]
 
