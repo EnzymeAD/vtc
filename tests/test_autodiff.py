@@ -18,6 +18,7 @@ from vtc._autodiff import (
     _enzyme_version,
     _load_enzyme,
     _pipeline_cache_key,
+    _scratch_allocator,
     autodiff,
     fwddiff,
 )
@@ -114,7 +115,11 @@ def test_reverse_autodiff_module_and_launcher_signature():
     assert module == ttir
     assert options == ("infn=kernel outfn=revdiffekernel argTys=enzyme_dup,enzyme_const,enzyme_dup "
                        "mode=ReverseModeCombined")
-    assert _pipeline_cache_key(spec) != _pipeline_cache_key(replace(spec, mode="ForwardMode"))
+    forward = replace(spec, mode="ForwardMode")
+    assert spec.pipeline.endswith("remove-unnecessary-enzyme-ops,canonicalize,lower-enzyme-triton,canonicalize")
+    assert "lower-enzyme-triton" not in forward.pipeline
+    assert replace(spec, pass_pipeline="enzyme-wrap{...}").pipeline == "enzyme-wrap{...}"
+    assert _pipeline_cache_key(spec) != _pipeline_cache_key(forward)
     # An explicit Enzyme-only pipeline bypasses the native TTIR optimizer.
     assert _pipeline_cache_key(spec) != _pipeline_cache_key(replace(spec, pass_pipeline=spec.pipeline))
     compiled = SimpleNamespace(src=SimpleNamespace(
@@ -147,7 +152,8 @@ def test_reverse_autodiff_launch_arguments(monkeypatch):
     compiled = SimpleNamespace(
         src=SimpleNamespace(
             signature={"x": "*fp32", "scale": "fp32", "output": "*fp32", "stride": "constexpr", "BLOCK": "constexpr"}),
-        function="function", packed_metadata="metadata", launch_metadata=lambda *args: None,
+        function="function", metadata=SimpleNamespace(global_scratch_size=0), packed_metadata="metadata",
+        launch_metadata=lambda *args: None,
         run=lambda *args: launches.append(args))
     binder = lambda *args, **kwargs: (None, [("*fp32", None), ("fp32", None), ("*fp32", None), ("constexpr", 1),
                                              ("constexpr", 128)], None)
@@ -231,6 +237,108 @@ def test_reverse_autodiff_reuses_softmax_division(fresh_triton_cache):
         ttir = triton.compile(source, target=GPUTarget("cuda", 80, 32)).asm["ttir"]
     divisions = [line.split("arith.divf ")[1].split(" :")[0] for line in ttir.splitlines() if "arith.divf " in line]
     assert len(divisions) == len(set(divisions))
+
+
+def test_scratch_allocator_restored_on_failure():
+    from triton.runtime import _allocation
+
+    original = _allocation.NullAllocator()
+    token = _allocation._allocator.set(original)
+    try:
+        with pytest.raises(RuntimeError, match="launch failed"):
+            with _scratch_allocator(0):
+                assert _allocation._allocator.get() is not original
+                raise RuntimeError("launch failed")
+        assert _allocation._allocator.get() is original
+    finally:
+        _allocation._allocator.reset(token)
+
+
+@pytest.fixture
+def tape_lowering():
+    if not _has_enzyme():
+        pytest.skip("Enzyme-JAX is required for Triton autodiff")
+    try:
+        _load_enzyme().run_pass_pipeline([], "module {}", "lower-enzyme-triton")
+    except ValueError as exc:
+        if "'lower-enzyme-triton' does not refer to a registered pass" in str(exc):
+            pytest.skip("Older Enzyme-JAX wheel without tape lowering")
+        raise
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+def test_reverse_loop_unbounded(tape_lowering, fresh_triton_cache):
+    @triton.jit
+    def sine(x, out, n):
+        idx = tl.arange(0, 64)
+        y = tl.load(x + idx)
+        for _ in range(n):
+            y = tl.sin(y)
+        tl.store(out + idx, y)
+
+    x, dx, out, seed = (torch.empty(64, device="cuda") for _ in range(4))
+    with pytest.raises(RuntimeError, match="cannot prove a constant upper bound for Triton tape length"):
+        autodiff(sine).warmup(Duplicated(x, dx), Duplicated(out, seed), Const(7), grid=(1,))
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.parametrize("static", [True, False])
+def test_reverse_loop_tape(static, tape_lowering, fresh_triton_cache):
+    from triton.runtime import _allocation
+
+    @triton.jit
+    def sine(x, out, counts, STATIC: tl.constexpr):
+        pid = tl.program_id(0)
+        idx = pid * 64 + tl.arange(0, 64)
+        y = tl.load(x + idx)
+        if STATIC:
+            steps = 4
+        else:
+            steps = tl.minimum(tl.load(counts + pid), 4)
+        for _ in range(steps):
+            y = tl.sin(3.141592653589793 * y)
+        tl.store(out + idx, y)
+
+    counts = torch.tensor([0, 1, 2, 4, 5], dtype=torch.int32, device="cuda")
+    grid = (counts.numel(),)
+    x = torch.linspace(-0.25, 0.25, 64 * grid[0], device="cuda").reshape(-1, 64)
+    seed = torch.linspace(0.1, 0.9, x.numel(), device=x.device).reshape_as(x)
+    inp = x.detach().requires_grad_()
+    ref = inp
+    for i in range(4):
+        y = torch.sin(torch.pi * ref)
+        ref = y if static else torch.where(counts[:, None] > i, y, ref)
+    grad = torch.autograd.grad(ref, inp, seed)[0]
+
+    diff = autodiff(sine)
+    dx, out, dout = torch.ones_like(x), torch.empty_like(x), seed.clone()
+    args = Duplicated(x, dx), Duplicated(out, dout), Const(counts)
+    kernel = diff.warmup(*args, grid=grid, STATIC=static)
+    assert "ttg.global_scratch_alloc" in kernel.asm["ttir"]
+    assert "memref." not in kernel.asm["ttir"]
+    assert kernel.metadata.global_scratch_size == 4 * 64 * 4
+
+    requests = []
+
+    def allocate(size, alignment, stream):
+        requests.append(size)
+        return torch.empty(size, dtype=torch.uint8, device=x.device)
+
+    token = _allocation._allocator.set(_allocation.NullAllocator())
+    try:
+        for launch in (1, 2):
+            if launch == 2:
+                triton.set_allocator(allocate)
+            previous = _allocation._allocator.get()
+            dout.copy_(seed)
+            diff[grid](*args, STATIC=static)
+            assert _allocation._allocator.get() is previous
+            torch.testing.assert_close(out, ref)
+            torch.testing.assert_close(dx, 1 + launch * grad, atol=3e-4, rtol=1e-4)
+            torch.testing.assert_close(dout, torch.zeros_like(dout))
+        assert requests == [grid[0] * kernel.metadata.global_scratch_size]
+    finally:
+        _allocation._allocator.reset(token)
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
