@@ -12,8 +12,8 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
     "triton>=3.9,<3.10",
-    # Enzyme-JAX vim/triton-ad-wheel at 861b2cd33, built with Bazel.
-    "enzyme-ad==0.0.10+vtc.855d596a1.d937e3dcd",
+    # Enzyme-JAX vim/triton-ad-wheel at 94a436a65, built with Bazel.
+    "enzyme-ad==0.0.10+vtc.74e4797b0.d937e3dcd",
 ]
 
 [project.optional-dependencies]
