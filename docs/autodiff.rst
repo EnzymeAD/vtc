@@ -133,7 +133,13 @@ reserves scratch space per Triton program for the loop's constant trip count
 or a proven upper bound. Each program reads only the iterations it executed.
 For example, a loop over ``range(tl.minimum(n, 4))`` that saves one 64-element
 FP32 tile per iteration reserves 1 KiB per program, even if ``n`` is smaller.
-Compilation fails when the pass cannot bound the tape.
+
+For a rectangular loop nest, the pass multiplies the proven bounds to
+reserve scratch. With at most four rows and three columns, the same tile
+needs 3 KiB per program. Within each program, slot ``i * cols + j`` uses
+the actual inner trip count ``cols``. The loops retain their runtime bounds.
+Compilation fails for unbounded dimensions or a tape containing separate
+allocations for individual rows.
 
 Triton requests scratch at launch. vtc respects an allocator registered with
 ``triton.set_allocator``. Otherwise it uses PyTorch on the current device for

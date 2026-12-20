@@ -445,6 +445,41 @@ def test_reverse_loop_tape(static, fresh_triton_cache):
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+def test_reverse_nested_loop_tape(fresh_triton_cache):
+    @triton.jit
+    def nested(x, out, counts):
+        pid = tl.program_id(0)
+        idx = pid * 64 + tl.arange(0, 64)
+        y = tl.load(x + idx)
+        rows = tl.minimum(tl.load(counts + 2 * pid), 4)
+        cols = tl.minimum(tl.load(counts + 2 * pid + 1), 3)
+        for i in range(rows):
+            for j in range(cols):
+                y = tl.sin(1.03 * y + (i + j) * 0.01)
+        tl.store(out + idx, y)
+
+    counts = torch.tensor([[0, 3], [4, 0], [2, 1], [3, 2], [4, 3], [5, 6]], dtype=torch.int32, device="cuda")
+    grid = (len(counts),)
+    x = torch.linspace(-3, 3, 64 * grid[0], device="cuda").reshape(-1, 64)
+    seed = torch.linspace(0.5, 1.25, x.numel(), device=x.device).reshape_as(x)
+    inp = x.double().requires_grad_()
+    ref = inp
+    for i in range(4):
+        for j in range(3):
+            active = (counts[:, :1] > i) & (counts[:, 1:] > j)
+            ref = torch.where(active, torch.sin(1.03 * ref + (i + j) * 0.01), ref)
+    grad = torch.autograd.grad(ref, inp, seed.double())[0]
+
+    dx, out, dout = torch.zeros_like(x), torch.empty_like(x), seed.clone()
+    kernel = autodiff(nested)[grid](Duplicated(x, dx), Duplicated(out, dout), Const(counts))
+    assert kernel.metadata.global_scratch_size == 4 * 3 * 64 * 4
+    assert "memref." not in kernel.asm["ttir"]
+    torch.testing.assert_close(out.double(), ref, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(dx.double(), grad, atol=1e-5, rtol=5e-5)
+    torch.testing.assert_close(dout, torch.zeros_like(dout))
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
 @pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
 def test_reverse_autodiff_hoists_shared_projection(fresh_triton_cache):
     @triton.jit
