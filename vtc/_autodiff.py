@@ -99,6 +99,7 @@ class _DiffSpec:
     keep_temps: bool
     pass_pipeline: str | None = None
     opt: _TritonOpt = _TritonOpt()
+    strong_zero: bool = False
 
     def pipeline(self, diff_name: str, signature: Sequence[str], activities: Sequence[str]) -> str:
         if self.pass_pipeline is not None:
@@ -184,6 +185,7 @@ def _build_enzyme_module(
     if len(arg_activities) != len(signature):
         raise RuntimeError("Triton autodiff activity/signature mismatch: "
                            f"got {len(arg_activities)} activities for {len(signature)} TTIR arguments")
+    mode_options = f"mode={spec.mode}" + (" strongZero=true" if spec.strong_zero else "")
     if spec.mode == _REVERSE_MODE:
         for ty, activity in zip(signature, arg_activities):
             if activity != "enzyme_const" and not _is_pointer_signature_type(ty):
@@ -191,7 +193,7 @@ def _build_enzyme_module(
                                 "Use Const for scalar arguments.")
         # Differentiate the TTIR entry directly. The call wrapper supports forward mode only.
         diff_name = _derivative_func_name(spec.mode, entry_name)
-        pass_arg = f"infn={entry_name} outfn={diff_name} argTys={','.join(arg_activities)} mode={spec.mode}"
+        pass_arg = f"infn={entry_name} outfn={diff_name} argTys={','.join(arg_activities)} {mode_options}"
         return ttir, pass_arg
 
     stablehlo_types = [_stablehlo_type(ty, ttir, spec.tensor_shape) for ty in signature]
@@ -202,7 +204,7 @@ def _build_enzyme_module(
     ret_activities = [arg_activities[idx] for idx in pointer_arg_indices]
     arg_activity_text = ",".join(arg_activities)
     ret_activity_text = ",".join(ret_activities)
-    pass_arg = f"infn=main outfn= argTys={arg_activity_text} retTys={ret_activity_text} mode={spec.mode}"
+    pass_arg = f"infn=main outfn= argTys={arg_activity_text} retTys={ret_activity_text} {mode_options}"
 
     args = ", ".join(f"%arg{idx}: {ty}" for idx, ty in enumerate(stablehlo_types))
     operands = ", ".join(f"%arg{idx}" for idx in range(len(signature)))
@@ -500,7 +502,7 @@ class _AutodiffKernel:
 
     def __init__(self, kernel, *, mode: str, arg_activities: Iterable[str | None] | None,
                  tensor_shape: int | Sequence[int] | None, keep_temps: bool, pass_pipeline: str | None,
-                 opt: _TritonOpt):
+                 opt: _TritonOpt, strong_zero: bool):
         self._kernel = kernel
         if mode not in (_FORWARD_MODE, _REVERSE_MODE):
             raise ValueError(f"Unsupported Triton autodiff mode {mode!r}. "
@@ -521,6 +523,7 @@ class _AutodiffKernel:
             if name not in kernel.arg_names:
                 raise ValueError(f"Unknown Triton kernel argument {name!r} for EnzymeTritonOpt")
         self._opt = opt
+        self._strong_zero = strong_zero
         self._pass_pipeline = pass_pipeline
         self._configured_arg_activities = _normalize_activities(arg_activities)
         if isinstance(tensor_shape, int):
@@ -629,6 +632,7 @@ class _AutodiffKernel:
             keep_temps=self._keep_temps,
             pass_pipeline=self._pass_pipeline,
             opt=self._opt,
+            strong_zero=self._strong_zero,
         )
 
         with _autodiff_pipeline(spec):
@@ -672,6 +676,7 @@ class _ForwardOptions(TypedDict, total=False):
     tensor_shape: int | Sequence[int] | None
     keep_temps: bool
     pass_pipeline: str | None
+    strong_zero: bool
     detach_softmax_shift: bool
 
 
@@ -700,6 +705,7 @@ def autodiff(
     tensor_shape: int | Sequence[int] | None = None,
     keep_temps: bool = False,
     pass_pipeline: str | None = None,
+    strong_zero: bool = False,
     detach_softmax_shift: bool = False,
     readonly_args: Sequence[str] = (),
     discard_output: Sequence[str] = (),
@@ -715,6 +721,8 @@ def autodiff(
     The kernel adds input gradients. Ordinary stores clear the corresponding
     output seeds. Floating-point atomic additions preserve those seeds.
     Use ``Const(value)`` for scalar arguments and inactive pointers in reverse mode.
+    Set ``strong_zero=True`` to ask Enzyme to preserve zero derivative contributions
+    through undefined arithmetic. This is off by default in both modes.
     By default Triton optimizes the primal and the public derivative TTIR.
     Within Enzyme-JAX, enzyme-triton-opt runs before and after differentiation.
     Use ``detach_softmax_shift=True`` to detach a finite row's softmax shift.
@@ -728,6 +736,8 @@ def autodiff(
     fills in the entry, mode and argument activities for each specialization.
     """
 
+    if not isinstance(strong_zero, bool):
+        raise TypeError("strong_zero must be a boolean")
     if not isinstance(allow_fp16_dot, bool) or not isinstance(detach_softmax_shift, bool):
         raise TypeError("allow_fp16_dot and detach_softmax_shift must be booleans")
 
@@ -745,6 +755,7 @@ def autodiff(
             keep_temps=keep_temps,
             pass_pipeline=pass_pipeline,
             opt=opt,
+            strong_zero=strong_zero,
         )
 
     if kernel is None:
@@ -766,7 +777,7 @@ def fwddiff(kernel: JITFunction[Any] | None = None,
 
     Use this function as a decorator or pass a JIT kernel directly.
     Use ``Duplicated(primal, tangent)`` for each active argument.
-    This accepts the same ``detach_softmax_shift`` and ``pass_pipeline``
+    This accepts the same ``strong_zero``, ``detach_softmax_shift`` and ``pass_pipeline``
     options as ``autodiff``.
     """
     return autodiff(kernel, mode=_FORWARD_MODE, **kwargs)

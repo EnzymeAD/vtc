@@ -87,6 +87,29 @@ def test_autodiff_requires_one_wrap_in_custom_pipeline(pipeline):
         autodiff(kernel, pass_pipeline=pipeline)
 
 
+@pytest.mark.parametrize("differentiate", [autodiff, fwddiff])
+def test_strong_zero_is_opt_in(differentiate):
+    @triton.jit
+    def kernel(x):
+        pass
+
+    with pytest.raises(TypeError, match="strong_zero"):
+        differentiate(kernel, strong_zero="false")
+    default = differentiate(kernel)
+    strong = differentiate(kernel, strong_zero=True)
+    spec = _DiffSpec(default._mode, ("x",), ("enzyme_dup",), ("x",), "test-version",
+                     (64,), False, strong_zero=default._strong_zero)
+    enabled = replace(spec, strong_zero=strong._strong_zero)
+    assert _pipeline_cache_key(spec) != _pipeline_cache_key(enabled)
+
+    def options(s):
+        ttir = "module { tt.func public @kernel(%x: !tt.ptr<f32>) { tt.return } }"
+        return _build_enzyme_module(ttir, "kernel", ("*f32",), s, s.arg_activities)[1]
+
+    assert "strongZero" not in options(spec)
+    assert options(enabled) == options(spec) + " strongZero=true"
+
+
 def test_reverse_optimization_options(monkeypatch):
     @triton.jit
     def kernel(X, BLOCK: tl.constexpr, scale, K, V, O):
@@ -516,6 +539,29 @@ def test_reverse_autodiff_hoists_shared_projection(fresh_triton_cache):
         kernels.append(compiled)
     assert kernels[0] is kernels[2]
     assert kernels[0].hash != kernels[1].hash
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("pipeline", [None, "enzyme-wrap{...},canonicalize,remove-unnecessary-enzyme-ops,canonicalize"])
+def test_reverse_masked_sqrt_strong_zero(pipeline, fresh_triton_cache):
+    device = triton.runtime.driver.active.get_active_torch_device()
+
+    @triton.jit
+    def masked_sqrt(x, out):
+        i = tl.arange(0, 64)
+        value = tl.load(x + i)
+        tl.store(out + i, tl.where(value > 0, tl.sqrt(value), 0.0))
+
+    x = torch.tensor([-1., 0., 1., 4.], device=device).repeat(16)
+    dx = torch.zeros_like(x)
+    out = torch.empty_like(x)
+    seed = torch.ones_like(x)
+    diff = autodiff(masked_sqrt, strong_zero=True, pass_pipeline=pipeline)
+    diff[(1,)](Duplicated(x, dx), Duplicated(out, seed))
+    torch.testing.assert_close(out, torch.tensor([0., 0., 1., 2.], device=device).repeat(16))
+    torch.testing.assert_close(dx, torch.tensor([0., 0., 0.5, 0.25], device=device).repeat(16))
+    torch.testing.assert_close(seed, torch.zeros_like(seed))
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

@@ -124,6 +124,23 @@ It does not need ``tensor_shape``. The argument remains available for forward mo
 The Enzyme-JAX build must include the Triton reverse rules and the
 ``remove-unnecessary-enzyme-ops`` pass. Unsupported operations cause a compilation error.
 
+Strong zero
+-----------
+
+Both ``autodiff`` and ``fwddiff`` default to ``strong_zero=False``. Set
+``strong_zero=True`` to ask Enzyme to preserve zero derivative contributions
+when a local derivative is undefined.
+
+For example, ``tl.where(x > 0, tl.sqrt(x), 0.0)`` evaluates the square root
+even on negative lanes. The mask gives these lanes a zero seed in reverse
+mode, but dividing that seed by ``2 * sqrt(x)`` still produces NaN.
+With ``autodiff(kernel, strong_zero=True)``, the square root rule returns zero
+on those lanes. Positive lanes keep their usual gradient.
+
+This option leaves primal evaluation unchanged. To keep the square root
+itself in its domain, guard its input with ``tl.where(x > 0, x, 1.0)``
+and retain the outer mask.
+
 Loop tapes in reverse mode
 --------------------------
 
@@ -228,9 +245,10 @@ Replacing the pipeline
 ``pass_pipeline`` replaces the complete Enzyme-JAX pass sequence for one
 ``autodiff`` or ``fwddiff`` kernel and skips VTC's two extra native TTIR
 optimization steps. Triton's ordinary backend TTIR stage still runs.
-An explicit pipeline cannot be combined with the options above.
+An explicit pipeline cannot be combined with the ``enzyme-triton-opt`` options above.
 Write the literal ``enzyme-wrap{...}`` where differentiation should happen.
-VTC fills in the specialized kernel signature and launch activities.
+VTC fills in the specialized kernel signature, launch activities and
+``strong_zero`` setting.
 All other text goes to the MLIR pass manager. If a pass reads an external
 file, include its content hash in the filename for cache invalidation.
 

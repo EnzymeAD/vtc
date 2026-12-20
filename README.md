@@ -5,16 +5,16 @@ vtc differentiates Triton kernels at the MLIR level with Enzyme. It exposes
 reverse mode. Both take the same launch grid as the original Triton kernel.
 Both [default pipelines](docs/autodiff.rst#choosing-the-ad-pass-pipeline) run
 `enzyme-triton-opt` before and after differentiation.
-Code using the Triton fork can change
-`from triton.experimental import Const, Duplicated, autodiff, fwddiff` to
-`from vtc import Const, Duplicated, autodiff, fwddiff`.
+For masked operations with invalid values on inactive lanes, enable strong
+zero with `vtc.autodiff(kernel, strong_zero=True)`. This option is off by
+default in both modes.
 
 ## Install
 
 VTC requires the Triton-enabled `enzyme-ad` wheel pinned in
 [`pyproject.toml`](pyproject.toml). To build it, activate your Python
 environment and run these commands from the VTC checkout. Git, Bazel and
-the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/fd5241d6ffc1e8767df7da4382ce35edcebe02e6/README.md#building-from-source)
+the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/90222417982333d53297f0267a0c4e70d10ddfd6/README.md#building-from-source)
 must already be installed.
 
 ```sh
@@ -36,8 +36,8 @@ If you have the matching compiler wheel, skip the build and run
 ### Build the compiler from Git
 
 The [installer](scripts/install_enzyme.py) shallow-clones
-[`vim/triton-ad-wheel` at `fd5241d6f`](https://github.com/EnzymeAD/Enzyme-JAX/commit/fd5241d6ffc1e8767df7da4382ce35edcebe02e6),
-which pins Enzyme [`33b9b8214`](https://github.com/EnzymeAD/Enzyme/commit/33b9b821473a7dfc44d51552a91063f24c1ded8d).
+[`vim/triton-ad-wheel` at `902224179`](https://github.com/EnzymeAD/Enzyme-JAX/commit/90222417982333d53297f0267a0c4e70d10ddfd6),
+which pins Enzyme [`d937e3dcd`](https://github.com/EnzymeAD/Enzyme/commit/d937e3dcd4bf54bee2bd227daf1ec70e38f974ed).
 It builds `//:wheel` for the running Python and installs the wheel into
 that same environment. The checkout is cached under `$XDG_CACHE_HOME/vtc`
 (default `~/.cache/vtc`). Use `--source-dir PATH` to reuse a clean checkout
