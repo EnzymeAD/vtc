@@ -79,8 +79,14 @@ Use ``Duplicated(primal, gradient)`` for each active pointer argument.
 The derivative kernel adds input gradients to the supplied buffers.
 Initialize these buffers to zero unless you want to add to existing gradients.
 Set each output gradient buffer to the required seed before each launch.
-The derivative kernel reads these seeds and clears them at stored addresses.
+An ordinary store consumes and clears the seed at the written address.
 Masked stores leave the other seed values unchanged.
+
+For a floating-point ``tl.atomic_add``, each participating value receives the
+destination seed. The previous destination value also contributes to the
+result, so its seed stays in the buffer. Reverse mode currently supports
+atomic addition when the returned old value has no active uses. The order
+of competing updates is unavailable to the reverse pass.
 
 By default, Triton runs loop-invariant code motion
 on the primal TTIR. For example, a dot product of two fixed vectors can move

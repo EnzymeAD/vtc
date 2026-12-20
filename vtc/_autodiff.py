@@ -712,7 +712,8 @@ def autodiff(
     In reverse mode, use ``Duplicated(primal, gradient)`` for each active pointer.
     Initialize input gradients to zero unless you want to add to existing gradients.
     Set output gradients to the required seeds before each launch.
-    The kernel adds input gradients and clears output seeds at stored addresses.
+    The kernel adds input gradients. Ordinary stores clear the corresponding
+    output seeds. Floating-point atomic additions preserve those seeds.
     Use ``Const(value)`` for scalar arguments and inactive pointers in reverse mode.
     By default Triton optimizes the primal and the public derivative TTIR.
     Within Enzyme-JAX, enzyme-triton-opt runs before and after differentiation.
