@@ -46,6 +46,65 @@ def reference(a, b, mask, scale=0.5):
     return torch.where(mask != 0, a.sin() * b * scale, a.sin())
 
 
+@pytest.mark.parametrize("case", ["inferred", "needs_primal", "view", "configured"])
+def test_torch_vjp_output_binding(monkeypatch, case):
+    @triton.jit
+    def kernel(out, x, n: tl.constexpr):
+        pass
+
+    activities = ("dup", "dup") if case == "configured" else None
+    diff = vtc.autodiff(kernel, arg_activities=activities)
+    scheduled = triton.heuristics({"n": lambda meta: meta["out"].val.numel()})(diff)
+    sizes = []
+
+    def run(*args, grid, warmup, **kwargs):
+        _, _, bound, flat, _, activity = diff._flatten_args(args, kwargs)
+        output, seed = flat["out"]
+        x, dx = flat["x"]
+        assert flat["n"] == (x.numel(),)
+        assert bound["out"].shape == x.shape
+        assert output.data_ptr() != seed.data_ptr()
+        sizes.append(output.numel())
+        if activity[0] == "enzyme_dupnoneed":
+            assert output.numel() == 1
+            if case == "needs_primal":
+                raise vtc._autodiff._RequiredPrimal("still used")
+        else:
+            assert output.shape == seed.shape == x.shape
+        dx.copy_(2 * x * seed)
+        seed.zero_()
+
+    monkeypatch.setattr(diff, "run", run)
+
+    def bind(inputs, outputs, dinputs, doutputs):
+        output = outputs[0].view_as(inputs[0]) if case == "view" else outputs[0]
+        return vtc.Duplicated(output, doutputs[0]), vtc.Duplicated(inputs[0], dinputs[0])
+
+    @vtc.torch.autograd(grid=(1,), vjp=(scheduled, bind))
+    def square(x):
+        return x.square()
+
+    x = torch.arange(8.0, requires_grad=True)
+    seed = torch.arange(16.0)[::2]
+    original = seed.clone()
+    dx, = torch.autograd.grad(square(x), x, seed)
+    torch.testing.assert_close(seed, original)
+    torch.testing.assert_close(dx, 2 * x * seed)
+    assert sizes == {"inferred": [1], "needs_primal": [1, 8], "view": [8], "configured": [8]}[case]
+
+
+def test_torch_inference_requires_direct_pairs():
+    x, dx, seed = (torch.empty(8) for _ in range(3))
+
+    def infer(bind, kernel=blend_vjp[0]):
+        return vtc.torch._bind_unused_outputs(kernel, bind, (x,), (dx,), (seed,))
+
+    assert infer(lambda xs, ys, dxs, dys: (vtc.Duplicated(ys[0], dxs[0]),)) is None
+    assert infer(lambda xs, ys, dxs, dys: (vtc.Duplicated(ys[0], dys[0]), vtc.Const(ys[0]))) is None
+    assert infer(lambda *args: pytest.fail("unexpected bind"), kernel=blend_kernel) is None
+    assert infer(lambda *args: pytest.fail("unexpected bind"), kernel=vtc.fwddiff(blend_kernel)) is None
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize("compile_model", [False, True])
 def test_reverse_only(compile_model):

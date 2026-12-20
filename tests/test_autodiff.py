@@ -14,6 +14,7 @@ import vtc
 from vtc._autodiff import (
     Const,
     Duplicated,
+    DuplicatedNoNeed,
     _AutodiffKernel,
     _DiffSpec,
     _TritonOpt,
@@ -49,6 +50,7 @@ def test_public_api():
     assert vtc.fwddiff is fwddiff
     assert vtc.Const is Const
     assert vtc.Duplicated is Duplicated
+    assert vtc.DuplicatedNoNeed is DuplicatedNoNeed
 
 
 @pytest.mark.parametrize("decorate, expected_mode, tensor_shape", [
@@ -118,9 +120,8 @@ def test_reverse_optimization_options(monkeypatch):
     def kernel(X, BLOCK: tl.constexpr, scale, K, V, O):
         pass
 
-    diff = autodiff(kernel, readonly_args=("K", "V"), allow_fp16_dot=True, discard_output="O",
-                    detach_softmax_shift=True)
-    activities = ("enzyme_dup", "enzyme_const", "enzyme_const", "enzyme_const", "enzyme_dup", "enzyme_dup")
+    diff = autodiff(kernel, readonly_args=("K", "V"), allow_fp16_dot=True, detach_softmax_shift=True)
+    activities = ("enzyme_dupnoneed", "enzyme_const", "enzyme_const", "enzyme_const", "enzyme_dup", "enzyme_dup")
     spec = _DiffSpec(diff._mode, tuple(kernel.arg_names), activities, ("X", "scale", "K", "V", "O"),
                      "test-version", None, False, opt=diff._opt)
     signature = ("*fp32", "fp32", "*fp32", "*fp32", "*fp32")
@@ -129,20 +130,20 @@ def test_reverse_optimization_options(monkeypatch):
     assert spec.pipeline("revdiffespecialized", signature, runtime) == (
         "enzyme-triton-opt{detach-softmax-shift=true},enzyme-wrap{...},canonicalize,"
         "remove-unnecessary-enzyme-ops,canonicalize,"
-        "enzyme-triton-opt{function=revdiffespecialized readonly-args=3,4 discard-output=6 allow-fp16-dot=true},"
+        "enzyme-triton-opt{function=revdiffespecialized readonly-args=3,4 allow-fp16-dot=true},"
         "lower-enzyme-triton,canonicalize")
     inferred = replace(spec, opt=replace(spec.opt, noalias_args=(0,)))
     pre, post = inferred.pipeline("revdiffespecialized", signature, runtime).split("enzyme-wrap{...}")
     assert pre == "enzyme-triton-opt{detach-softmax-shift=true},"
     assert post == (
         ",canonicalize,remove-unnecessary-enzyme-ops,canonicalize,"
-        "enzyme-triton-opt{function=revdiffespecialized readonly-args=3,4 discard-output=6 "
+        "enzyme-triton-opt{function=revdiffespecialized readonly-args=3,4 "
         "noalias-args=0 allow-fp16-dot=true},lower-enzyme-triton,canonicalize")
     assert _pipeline_cache_key(spec) != _pipeline_cache_key(inferred)
     for name in ("BLOCK", "scale"):
         with pytest.raises(TypeError, match="runtime pointer"):
             replace(spec, opt=autodiff(kernel, readonly_args=name)._opt).pipeline("rev", signature, runtime)
-    for opt in (_TritonOpt(), replace(spec.opt, readonly_args=()), replace(spec.opt, discard_output=()),
+    for opt in (_TritonOpt(), replace(spec.opt, readonly_args=()),
                 replace(spec.opt, allow_fp16_dot=False), replace(spec.opt, detach_softmax_shift=False)):
         assert _pipeline_cache_key(spec) != _pipeline_cache_key(replace(spec, opt=opt))
 
@@ -170,9 +171,7 @@ def test_forward_optimization_options():
     with pytest.raises(ValueError, match="require reverse mode"):
         fwddiff(kernel, readonly_args=("X",))
     with pytest.raises(ValueError, match="Unknown Triton kernel argument"):
-        autodiff(kernel, discard_output="missing")
-    with pytest.raises(ValueError, match="cannot also be listed"):
-        autodiff(kernel, readonly_args=("X",), discard_output="X")
+        autodiff(kernel, readonly_args="missing")
     with pytest.raises(ValueError, match="pass_pipeline replaces"):
         autodiff(kernel, pass_pipeline="enzyme-wrap{...}", allow_fp16_dot=True)
     with pytest.raises(TypeError, match="booleans"):
@@ -228,7 +227,7 @@ def test_auto_replay_checks_all_pointer_arguments():
         return _noalias_args(names, specialization, args | overrides, device, opt)
 
     assert candidates() == (0, 3, 4)
-    assert candidates(_TritonOpt(readonly_args=("weight",), discard_output=("out",))) == (0,)
+    assert candidates(_TritonOpt(readonly_args=("weight",))) == (0, 4)
     assert candidates(weight=(x[16:],)) == (4,)
     assert candidates(weight=(dx[16:],)) == (0, 4)
     assert candidates(out=(out, x)) == (3, 4)
@@ -258,15 +257,42 @@ def test_autodiff_mode_and_arguments(mode):
     assert activities == ("enzyme_dup", "enzyme_const", "enzyme_dup", "enzyme_const")
 
 
-def test_reverse_autodiff_module_and_launcher_signature():
+def test_duplicated_no_need_is_reverse_only():
+    @triton.jit
+    def kernel(out):
+        pass
+
+    output, seed = object(), object()
+    arg = DuplicatedNoNeed(output, seed)
+    _, _, _, flat, _, activities = autodiff(kernel)._flatten_args((), {"out": arg})
+    assert flat == {"out": (output, seed)}
+    assert activities == ("enzyme_dupnoneed",)
+    for activity in ("dupnoneed", "duplicatednoneed", "enzyme_dupnoneed"):
+        diff = autodiff(kernel, arg_activities=(activity,))
+        assert diff._flatten_args((Duplicated(output, seed),), {})[-1] == activities
+        with pytest.raises(TypeError, match="must be wrapped"):
+            diff._flatten_args((output,), {})
+    with pytest.raises(TypeError, match="requires reverse mode"):
+        fwddiff(kernel)._flatten_args((arg,), {})
+    with pytest.raises(TypeError, match="requires reverse mode"):
+        fwddiff(kernel, arg_activities=("dupnoneed",))
+    with pytest.raises(ValueError, match="cannot also be listed"):
+        autodiff(kernel, readonly_args="out")._flatten_args((arg,), {})
+
+
+@pytest.mark.parametrize("output_activity", ["enzyme_dup", "enzyme_dupnoneed"])
+def test_reverse_autodiff_module_and_launcher_signature(output_activity):
     spec = _DiffSpec("ReverseModeCombined", ("x", "scale", "out", "BLOCK"),
-                     ("enzyme_dup", "enzyme_const", "enzyme_dup", "enzyme_const"), ("x", "scale", "out"),
+                     ("enzyme_dup", "enzyme_const", output_activity, "enzyme_const"), ("x", "scale", "out"),
                      "test-version", None, False)
     ttir = "module { tt.func public @kernel(%x: !tt.ptr<f32>, %scale: f32, %out: !tt.ptr<f32>) { tt.return } }"
     module, options = _build_enzyme_module(ttir, "kernel", ("*fp32", "fp32", "*fp32"), spec, spec.arg_activities[:3])
     assert module == ttir
-    assert options == ("infn=kernel outfn=revdiffekernel argTys=enzyme_dup,enzyme_const,enzyme_dup "
+    assert options == (f"infn=kernel outfn=revdiffekernel argTys=enzyme_dup,enzyme_const,{output_activity} "
                        "mode=ReverseModeCombined")
+    if output_activity == "enzyme_dupnoneed":
+        regular = replace(spec, arg_activities=("enzyme_dup", "enzyme_const", "enzyme_dup", "enzyme_const"))
+        assert _pipeline_cache_key(regular) != _pipeline_cache_key(spec)
     forward = replace(spec, mode="ForwardMode")
 
     def pipeline(s):
@@ -309,15 +335,17 @@ def test_missing_default_pass_requires_pinned_wheel(monkeypatch, mode, missing):
     run.assert_called_once()
 
 
-def test_reverse_autodiff_rejects_active_scalar():
-    spec = _DiffSpec("ReverseModeCombined", ("x", ), ("enzyme_dup", ), ("x", ), "test-version", None, False)
+@pytest.mark.parametrize("activity", ["enzyme_dup", "enzyme_dupnoneed"])
+def test_reverse_autodiff_rejects_active_scalar(activity):
+    spec = _DiffSpec("ReverseModeCombined", ("x", ), (activity, ), ("x", ), "test-version", None, False)
     with pytest.raises(TypeError, match="Use Const for scalar arguments"):
         _build_enzyme_module("", "kernel", ("fp32", ), spec, spec.arg_activities)
     with pytest.raises(RuntimeError, match="activity/signature mismatch"):
         _build_enzyme_module("", "kernel", ("*fp32", ), spec, ())
 
 
-def test_reverse_autodiff_launch_arguments(monkeypatch):
+@pytest.mark.parametrize("annotation", [Duplicated, DuplicatedNoNeed])
+def test_reverse_autodiff_launch_arguments(monkeypatch, annotation):
     ad = vtc._autodiff
     from triton.runtime.driver import driver
 
@@ -330,7 +358,8 @@ def test_reverse_autodiff_launch_arguments(monkeypatch):
     compiled = SimpleNamespace(
         src=SimpleNamespace(
             signature={"x": "*fp32", "scale": "fp32", "output": "*fp32", "stride": "constexpr", "BLOCK": "constexpr"}),
-        function="function", metadata=SimpleNamespace(global_scratch_size=0), packed_metadata="metadata",
+        function="function", metadata=SimpleNamespace(global_scratch_size=0, vtc_unused_outputs=["output"]),
+        packed_metadata="metadata",
         launch_metadata=lambda *args: None,
         run=lambda *args: launches.append(args))
     binder = lambda *args, **kwargs: (None, [("*fp32", None), ("fp32", None), ("*fp32", None), ("constexpr", 1),
@@ -340,6 +369,7 @@ def test_reverse_autodiff_launch_arguments(monkeypatch):
                         SimpleNamespace(get_current_device=lambda: 0, get_current_stream=lambda device: 42))
     monkeypatch.setattr(ad, "_load_enzyme", lambda: None)
     monkeypatch.setattr(ad, "_enzyme_version", lambda: "test-version")
+    monkeypatch.setattr(ad, "_noalias_args", lambda *args: (0, 3))
     original_hook = triton.knobs.runtime.add_stages_inspection_hook
 
     def compile_kernel(*args, **kwargs):
@@ -351,7 +381,7 @@ def test_reverse_autodiff_launch_arguments(monkeypatch):
     monkeypatch.setattr(kernel, "run", compile_kernel)
     diff = autodiff(kernel)
     grid = lambda meta: (meta["BLOCK"] // 128, )
-    args = (Duplicated(x, dx), Const(2.0), Duplicated(output, seed), Const(1))
+    args = (Duplicated(x, dx), Const(2.0), annotation(output, seed), Const(1))
     assert diff.warmup(*args, grid=grid, BLOCK=128) is compiled
     assert not launches
     for _ in range(2):
@@ -361,6 +391,16 @@ def test_reverse_autodiff_launch_arguments(monkeypatch):
         assert triton.knobs.runtime.add_stages_inspection_hook is original_hook
     with pytest.raises(TypeError, match="cannot differentiate constexpr argument 'stride'"):
         diff[grid](*args[:3], Duplicated(1, 1), BLOCK=128)
+    with pytest.raises(TypeError, match="cannot differentiate scalar 'scale'"):
+        diff[grid](args[0], annotation(2.0, 1.0), *args[2:], BLOCK=128)
+    if annotation is DuplicatedNoNeed:
+        del compiled.metadata.vtc_unused_outputs
+        with pytest.raises(RuntimeError, match="still used"):
+            diff[grid](*args, BLOCK=128)
+        monkeypatch.setattr(ad, "_noalias_args", lambda *args: (0,))
+        with pytest.raises(RuntimeError, match="disjoint"):
+            autodiff(kernel, auto_replay=False)[grid](*args, BLOCK=128)
+        assert len(launches) == 2
 
 
 @pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
@@ -413,10 +453,14 @@ def test_optimized_softmax_compile(mode, fresh_triton_cache):
     if mode == "ForwardMode":
         diff = fwddiff(softmax, detach_softmax_shift=True)
     else:
-        diff = autodiff(softmax, detach_softmax_shift=True, readonly_args="x", discard_output="out")
-    spec = _DiffSpec(mode, names, ("enzyme_dup", "enzyme_dup"), names, _enzyme_version(), None, False, opt=diff._opt)
+        diff = autodiff(softmax, detach_softmax_shift=True, readonly_args="x")
+    output = "enzyme_dup" if mode == "ForwardMode" else "enzyme_dupnoneed"
+    spec = _DiffSpec(mode, names, ("enzyme_dup", output), names, _enzyme_version(), None, False, opt=diff._opt)
     with _autodiff_pipeline(spec):
-        ttir = triton.compile(source, target=GPUTarget("cuda", 80, 32)).asm["ttir"]
+        binary = triton.compile(source, target=GPUTarget("cuda", 80, 32))
+    ttir = binary.asm["ttir"]
+    if mode == "ReverseModeCombined":
+        assert binary.metadata.vtc_unused_outputs == ["out"]
     # Detaching removes the two reductions for the derivative of max.
     assert ttir.count('"tt.reduce"') == 3
     # In reverse only the seed-clearing store remains.
@@ -459,6 +503,53 @@ def test_scratch_allocator_restored_on_failure():
         assert _allocation._allocator.get() is original
     finally:
         _allocation._allocator.reset(token)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+def test_reverse_duplicated_no_need_masked_output(fresh_triton_cache):
+    @triton.jit
+    def square(y, x, n):
+        offsets = tl.arange(0, 64)
+        value = tl.load(x + offsets)
+        tl.store(y + offsets, value * value, offsets < n)
+
+    x = torch.arange(64, device="cuda", dtype=torch.float32)
+    y = torch.full_like(x, -1)
+    dx, seed = torch.zeros_like(x), torch.ones_like(y)
+    reverse = autodiff(square)
+    args = DuplicatedNoNeed(y, seed), Duplicated(x, dx), 43
+    omitted = reverse[(1,)](*args)
+    assert omitted.metadata.vtc_unused_outputs == ["y"]
+    assert omitted.asm["ttir"].count("tt.store") == 1
+    torch.testing.assert_close(y, torch.full_like(y, -1))
+    torch.testing.assert_close(dx, torch.where(x < 43, 2 * x, 0.0))
+    torch.testing.assert_close(seed, (x >= 43).float())
+    seed.fill_(1)
+    normal = reverse[(1,)](Duplicated(y, seed), *args[1:])
+    assert normal is not omitted
+    torch.testing.assert_close(y, torch.where(x < 43, x * x, -1.0))
+    for alias in (x, dx, seed):
+        with pytest.raises(RuntimeError, match="disjoint"):
+            reverse[(1,)](DuplicatedNoNeed(alias.view_as(y), seed), *args[1:])
+
+
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+def test_reverse_duplicated_no_need_detects_readback(fresh_triton_cache):
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    @triton.jit
+    def update(out, x):
+        tl.store(out, tl.load(out) * tl.load(x))
+
+    names = ("out", "x")
+    source = ASTSource(update, signature=dict.fromkeys(names, "*fp32"))
+    spec = _DiffSpec("ReverseModeCombined", names, ("enzyme_dupnoneed", "enzyme_dup"),
+                     names, _enzyme_version(), None, False)
+    with _autodiff_pipeline(spec):
+        for _ in range(2):  # The proof must survive a disk cache hit.
+            compiled = triton.compile(source, target=GPUTarget("cuda", 80, 32))
+            assert compiled.metadata.vtc_unused_outputs == []
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

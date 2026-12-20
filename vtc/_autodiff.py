@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterable, Protocol, Sequence, TypedDict, Unpac
 
 from triton import JITFunction, knobs
 
-__all__ = ["Const", "Duplicated", "autodiff", "fwddiff"]
+__all__ = ["Const", "Duplicated", "DuplicatedNoNeed", "autodiff", "fwddiff"]
 
 _FORWARD_MODE = "ForwardMode"
 _REVERSE_MODE = "ReverseModeCombined"
@@ -48,6 +48,19 @@ class Duplicated:
 
 
 @dataclass(frozen=True)
+class DuplicatedNoNeed(Duplicated):
+    """Active, disjoint write-only output whose primal result is unused in reverse mode."""
+
+
+class _InferredOutput(DuplicatedNoNeed):
+    """The torch binder has paired an output placeholder with its seed."""
+
+
+class _RequiredPrimal(RuntimeError):
+    """VTC could not prove that a no-need output may be omitted."""
+
+
+@dataclass(frozen=True)
 class Const:
     val: Any
 
@@ -56,13 +69,12 @@ class Const:
 class _TritonOpt:
     detach_softmax_shift: bool = False
     readonly_args: tuple[str, ...] = ()
-    discard_output: tuple[str, ...] = ()
     allow_fp16_dot: bool = False
     noalias_args: tuple[int, ...] = ()
 
     @property
     def has_post_ad_options(self) -> bool:
-        return bool(self.readonly_args or self.discard_output or self.allow_fp16_dot or self.noalias_args)
+        return bool(self.readonly_args or self.allow_fp16_dot or self.noalias_args)
 
     def post_ad(self, diff_name: str, runtime_names: Sequence[str], signature: Sequence[str],
                 activities: Sequence[str]) -> str:
@@ -76,16 +88,14 @@ class _TritonOpt:
         for name, ty, activity in zip(runtime_names, signature, activities, strict=True):
             if _is_pointer_signature_type(ty):
                 pointers[name] = str(index)
-            index += 2 if activity == "enzyme_dup" else 1
+            index += 1 if activity == "enzyme_const" else 2
 
         options = [f"function={diff_name}"]
-        for option, names in (("readonly-args", self.readonly_args), ("discard-output", self.discard_output)):
-            if not names:
-                continue
-            for name in names:
+        if self.readonly_args:
+            for name in self.readonly_args:
                 if name not in pointers:
-                    raise TypeError(f"{option} requires a runtime pointer argument, got {name!r}")
-            options.append(f"{option}={','.join(pointers[name] for name in names)}")
+                    raise TypeError(f"readonly-args requires a runtime pointer argument, got {name!r}")
+            options.append(f"readonly-args={','.join(pointers[name] for name in self.readonly_args)}")
         if self.noalias_args:
             options.append(f"noalias-args={','.join(map(str, self.noalias_args))}")
         if self.allow_fp16_dot:
@@ -105,6 +115,20 @@ class _DiffSpec:
     pass_pipeline: str | None = None
     opt: _TritonOpt = _TritonOpt()
     strong_zero: bool = False
+
+    def no_need_args(self) -> dict[int, str]:
+        """Map derivative ABI positions to primal output names after specialization."""
+        outputs = {}
+        if "enzyme_dupnoneed" not in self.arg_activities:
+            return outputs
+        index = 0
+        for name, activity in zip(self.arg_names, self.arg_activities, strict=True):
+            if name not in self.runtime_arg_names:
+                continue
+            if activity == "enzyme_dupnoneed":
+                outputs[index] = name
+            index += 1 if activity == "enzyme_const" else 2
+        return outputs
 
     def pipeline(self, diff_name: str, signature: Sequence[str], activities: Sequence[str]) -> str:
         if self.pass_pipeline is not None:
@@ -194,7 +218,7 @@ def _build_enzyme_module(
     if spec.mode == _REVERSE_MODE:
         for ty, activity in zip(signature, arg_activities):
             if activity != "enzyme_const" and not _is_pointer_signature_type(ty):
-                raise TypeError("Triton reverse mode supports Duplicated only for pointer arguments. "
+                raise TypeError("Triton reverse mode supports active arguments only for pointers. "
                                 "Use Const for scalar arguments.")
         # Differentiate the TTIR entry directly. The call wrapper supports forward mode only.
         diff_name = _derivative_func_name(spec.mode, entry_name)
@@ -411,8 +435,23 @@ def _compose_pipeline_hook(previous_hook: _PipelineStagesHook | None, spec: _Dif
             return key, digest
 
         def custom_ttir(src: Any, metadata: dict[str, Any]) -> Any:
-            mod = original_ttir(src, metadata)
-            return _differentiate_ttir_module(mod, spec)
+            mod = _differentiate_ttir_module(original_ttir(src, metadata), spec)
+            if outputs := spec.no_need_args():
+                # Only an unused primal is safe to replace with a placeholder.
+                # Store the proof with the binary, including on disk cache hits.
+                fn = mod.get_function(mod.get_entry_func_name())
+                num_shadows = sum(activity != "enzyme_const" for activity in spec.arg_activities)
+                if fn.get_num_args() != len(spec.runtime_arg_names) + num_shadows:
+                    raise _RequiredPrimal("Unexpected DuplicatedNoNeed derivative signature")
+                unused = {fn.args(index).id(): name for index, name in outputs.items()}
+
+                def check_uses(op):
+                    for i in range(op.get_num_operands()):
+                        unused.pop(op.get_operand(i).id(), None)
+
+                mod.walk(check_uses)
+                metadata["vtc_unused_outputs"] = list(unused.values())
+            return mod
 
         stages["ttir"] = custom_ttir
         return key, digest
@@ -468,16 +507,22 @@ def _scratch_allocator(device: int):
 
 
 def _flatten_arg(arg: Any, configured_activity: str | None) -> tuple[Any, tuple[Any, ...], str]:
+    if isinstance(arg, _InferredOutput):
+        # Preserve shape and strides through binding and Triton heuristics.
+        # Use disjoint storage for the actual pointer passed to the kernel.
+        placeholder = arg.dval.new_empty(())
+        return placeholder, (placeholder, arg.dval), "enzyme_dupnoneed"
     if isinstance(arg, Duplicated):
-        return arg.val, (arg.val, arg.dval), "enzyme_dup"
+        no_need = isinstance(arg, DuplicatedNoNeed) or configured_activity == "enzyme_dupnoneed"
+        return arg.val, (arg.val, arg.dval), "enzyme_dupnoneed" if no_need else "enzyme_dup"
     if isinstance(arg, Const):
         return arg.val, (arg.val, ), "enzyme_const"
 
     if configured_activity == "enzyme_const":
         return arg, (arg, ), "enzyme_const"
-    if configured_activity == "enzyme_dup":
+    if configured_activity in ("enzyme_dup", "enzyme_dupnoneed"):
         raise TypeError("Active Triton autodiff arguments must be wrapped as "
-                        "vtc.Duplicated(primal, derivative)")
+                        "vtc.Duplicated(primal, derivative) or vtc.DuplicatedNoNeed(output, seed)")
 
     if hasattr(arg, "data_ptr") and hasattr(arg, "dtype"):
         raise TypeError("Tensor arguments to Triton autodiff must be wrapped as "
@@ -508,7 +553,7 @@ def _noalias_args(arg_names: Sequence[str], specialization, flat_args: dict[str,
                 return ()
             index += 1
             continue
-        if name not in opt.readonly_args and name not in opt.discard_output:
+        if name not in opt.readonly_args:
             candidates.append(index)
         for value in args:
             if (type(value) not in (torch.Tensor, torch.nn.Parameter) or value.device.type != "cuda"
@@ -540,6 +585,9 @@ def _normalize_activity(activity: str | None) -> str | None:
         "duplicated": "enzyme_dup",
         "active": "enzyme_dup",
         "enzyme_dup": "enzyme_dup",
+        "dupnoneed": "enzyme_dupnoneed",
+        "duplicatednoneed": "enzyme_dupnoneed",
+        "enzyme_dupnoneed": "enzyme_dupnoneed",
         "const": "enzyme_const",
         "constant": "enzyme_const",
         "enzyme_const": "enzyme_const",
@@ -574,10 +622,8 @@ class _AutodiffKernel:
             if opt != _TritonOpt():
                 raise ValueError("pass_pipeline replaces the default pipeline and cannot take EnzymeTritonOpt options")
         if mode != _REVERSE_MODE and opt.has_post_ad_options:
-            raise ValueError("readonly_args, discard_output and allow_fp16_dot require reverse mode")
-        if set(opt.discard_output).intersection(opt.readonly_args):
-            raise ValueError("discard_output cannot also be listed in readonly_args")
-        for name in opt.readonly_args + opt.discard_output:
+            raise ValueError("readonly_args and allow_fp16_dot require reverse mode")
+        for name in opt.readonly_args:
             if name not in kernel.arg_names:
                 raise ValueError(f"Unknown Triton kernel argument {name!r} for EnzymeTritonOpt")
         self._opt = opt
@@ -585,6 +631,8 @@ class _AutodiffKernel:
         self._strong_zero = strong_zero
         self._pass_pipeline = pass_pipeline
         self._configured_arg_activities = _normalize_activities(arg_activities)
+        if mode != _REVERSE_MODE and "enzyme_dupnoneed" in (self._configured_arg_activities or ()):
+            raise TypeError("DuplicatedNoNeed requires reverse mode")
         if isinstance(tensor_shape, int):
             self._tensor_shape = (tensor_shape, )
         elif tensor_shape is None:
@@ -620,6 +668,7 @@ class _AutodiffKernel:
         bound.apply_defaults()
 
         flat_args_by_name = {}
+        primal_bound_args = {}
         activities = []
         for idx, name in enumerate(arg_names):
             arg = bound.arguments[name]
@@ -627,11 +676,17 @@ class _AutodiffKernel:
             if self._configured_arg_activities is not None and idx < len(args):
                 configured = self._configured_arg_activities[idx]
             compile_arg, flat_args, activity = _flatten_arg(arg, configured)
+            if activity == "enzyme_dupnoneed":
+                if self._mode != _REVERSE_MODE:
+                    raise TypeError("DuplicatedNoNeed requires reverse mode")
+                if name in self._opt.readonly_args:
+                    raise ValueError(f"DuplicatedNoNeed output {name!r} cannot also be listed in readonly_args")
             bound.arguments[name] = compile_arg
+            # Launch metadata callbacks should see the original shape.
+            primal_bound_args[name] = arg.val if isinstance(arg, _InferredOutput) else compile_arg
             flat_args_by_name[name] = flat_args
             activities.append(activity)
         compile_kwargs.update(bound.kwargs)
-        primal_bound_args = dict(bound.arguments)
         return bound.args, compile_kwargs, primal_bound_args, flat_args_by_name, arg_names, tuple(activities)
 
     @staticmethod
@@ -653,7 +708,7 @@ class _AutodiffKernel:
             runtime_arg_names.append(name)
             activity = activity_by_name[name]
             expanded.append(ty)
-            if activity == "enzyme_dup":
+            if activity != "enzyme_const":
                 expanded.append(ty)
         runtime_arg_names = tuple(runtime_arg_names)
         if runtime_arg_names != expected_runtime_arg_names:
@@ -677,15 +732,14 @@ class _AutodiffKernel:
         runtime_arg_names = tuple(name for name, specialized in zip(arg_names, specialization)
                                   if specialized[0] != "constexpr")
         if self._mode == _REVERSE_MODE:
-            for name, activity in zip(arg_names, activities):
-                if activity != "enzyme_const" and name not in runtime_arg_names:
+            for name, activity, (ty, _) in zip(arg_names, activities, specialization, strict=True):
+                if activity == "enzyme_const":
+                    continue
+                if ty == "constexpr":
                     raise TypeError(
                         f"Triton reverse mode cannot differentiate constexpr argument {name!r}. Use Const instead.")
-        opt = self._opt
-        if self._auto_replay:
-            indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, opt)
-            if indices:
-                opt = replace(opt, noalias_args=indices)
+                if not isinstance(ty, str) or not _is_pointer_signature_type(ty):
+                    raise TypeError(f"Triton reverse mode cannot differentiate scalar {name!r}. Use Const instead.")
         spec = _DiffSpec(
             mode=self._mode,
             arg_names=arg_names,
@@ -695,12 +749,25 @@ class _AutodiffKernel:
             tensor_shape=self._tensor_shape,
             keep_temps=self._keep_temps,
             pass_pipeline=self._pass_pipeline,
-            opt=opt,
+            opt=self._opt,
             strong_zero=self._strong_zero,
         )
+        outputs = spec.no_need_args()
+        if self._auto_replay or outputs:
+            indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, self._opt)
+            for index, name in outputs.items():
+                if index not in indices:
+                    raise _RequiredPrimal(f"DuplicatedNoNeed output {name!r} requires disjoint CUDA tensor storage")
+            if self._auto_replay:
+                replay = tuple(i for i in indices if i not in outputs)
+                if replay:
+                    spec = replace(spec, opt=replace(self._opt, noalias_args=replay))
 
         with _autodiff_pipeline(spec):
             kernel = self._kernel.run(*compile_args, grid=grid, warmup=True, **compile_kwargs)
+        for name in outputs.values():
+            if name not in getattr(kernel.metadata, "vtc_unused_outputs", ()):
+                raise _RequiredPrimal(f"DuplicatedNoNeed output {name!r} is still used by the derivative")
         activity_by_name = dict(zip(arg_names, activities))
         runtime_arg_names = self._patch_launcher_signature(kernel, activity_by_name, runtime_arg_names)
 
@@ -747,7 +814,6 @@ class _ForwardOptions(TypedDict, total=False):
 class _DiffOptions(_ForwardOptions, total=False):
     auto_replay: bool
     readonly_args: Sequence[str]
-    discard_output: Sequence[str]
     allow_fp16_dot: bool
 
 
@@ -774,7 +840,6 @@ def autodiff(
     detach_softmax_shift: bool = False,
     auto_replay: bool = True,
     readonly_args: Sequence[str] = (),
-    discard_output: Sequence[str] = (),
     allow_fp16_dot: bool = False,
 ) -> _AutodiffKernel | _KernelDecorator:
     """Differentiate a kernel. The default mode is ``ReverseModeCombined``.
@@ -782,6 +847,8 @@ def autodiff(
     Use this function as a decorator or pass a JIT kernel directly.
     The mode must be ``ForwardMode`` or ``ReverseModeCombined``.
     In reverse mode, use ``Duplicated(primal, gradient)`` for each active pointer.
+    Use ``DuplicatedNoNeed(output, seed)`` for a disjoint write-only output
+    if you only need its gradient. The compiler omits its primal stores.
     Initialize input gradients to zero unless you want to add to existing gradients.
     Set output gradients to the required seeds before each launch.
     The kernel adds input gradients. Ordinary stores clear the corresponding
@@ -795,7 +862,6 @@ def autodiff(
     Reverse mode automatically reloads eligible read-only tiles from disjoint
     CUDA PyTorch tensors. Set ``auto_replay=False`` to skip this inference.
     ``readonly_args`` independently promises that named inputs stay immutable.
-    ``discard_output`` names disjoint, write-only, unused primal output buffers.
     ``allow_fp16_dot=True`` permits rounding selected dot inputs to FP16.
     These options preserve the default passes. Both numerical options can
     change gradients and require validation for the kernel's input range.
@@ -811,10 +877,8 @@ def autodiff(
     if not isinstance(allow_fp16_dot, bool) or not isinstance(detach_softmax_shift, bool):
         raise TypeError("allow_fp16_dot and detach_softmax_shift must be booleans")
 
-    def names(args: Sequence[str]) -> tuple[str, ...]:
-        return (args,) if isinstance(args, str) else tuple(dict.fromkeys(args))
-
-    opt = _TritonOpt(detach_softmax_shift, names(readonly_args), names(discard_output), allow_fp16_dot)
+    names = (readonly_args,) if isinstance(readonly_args, str) else tuple(dict.fromkeys(readonly_args))
+    opt = _TritonOpt(detach_softmax_shift, names, allow_fp16_dot)
 
     def decorator(fn: JITFunction[Any]) -> _AutodiffKernel:
         return _AutodiffKernel(

@@ -7,9 +7,41 @@ from functools import partial, wraps
 from itertools import count
 
 import torch
+from triton.runtime.autotuner import Heuristics
+
+from ._autodiff import Const, Duplicated, _AutodiffKernel, _InferredOutput, _RequiredPrimal, _REVERSE_MODE
 
 
 _op_ids = count()
+
+
+def _bind_unused_outputs(kernel, bind_args, inputs, dinputs, doutputs):
+    """Recognize direct output/seed pairs in a VTC reverse launch."""
+    while isinstance(kernel, Heuristics):
+        kernel = kernel.fn
+    if (not isinstance(kernel, _AutodiffKernel) or kernel._mode != _REVERSE_MODE
+            or kernel._configured_arg_activities is not None):
+        return None
+
+    # Use the contiguous seed copies for output metadata while binding. Only
+    # direct pairs can be replaced with disjoint placeholders at launch.
+    outputs = tuple(dy.detach() for dy in doutputs)
+    pending = {id(y): dy for y, dy in zip(outputs, doutputs)}
+    known = {id(x) for x in (*inputs, *dinputs)}
+    args = []
+    for arg in bind_args(inputs, outputs, dinputs, doutputs):
+        if type(arg) is Duplicated and id(arg.val) in pending:
+            if arg.dval is not pending.pop(id(arg.val)):
+                return None
+            args.append(_InferredOutput(arg.val, arg.dval))
+            continue
+        values = ((arg.val, arg.dval) if isinstance(arg, Duplicated) else
+                  (arg.val,) if isinstance(arg, Const) else (arg,))
+        # Views, repeated outputs and custom buffers require real scratch.
+        if any(isinstance(x, torch.Tensor) and id(x) not in known for x in values):
+            return None
+        args.append(arg)
+    return None if pending else args
 
 
 def autograd(launcher=None, *, grid: Iterable[int] | Callable[..., Iterable[int]], vjp, jvp=None):
@@ -17,6 +49,9 @@ def autograd(launcher=None, *, grid: Iterable[int] | Callable[..., Iterable[int]
 
     grid is a tuple or a function of the launcher's arguments. Each binder receives
     (inputs, outputs, dinputs, doutputs) and returns arguments in kernel order.
+    The binder must be pure. Use output buffers only for metadata and binding.
+    A VTC reverse rule can omit scratch and primal stores for write-only
+    outputs bound as Duplicated(outputs[i], doutputs[i]).
     Inputs include scalar parameters and defaults, in signature order. Inactive
     integer and scalar inputs have None shadows. Tensor inputs must be contiguous,
     real, read-only and on the same device. Each output is a fresh contiguous
@@ -51,16 +86,24 @@ def autograd(launcher=None, *, grid: Iterable[int] | Callable[..., Iterable[int]
                 dinputs[pos] = dx
                 grads.append(dx)
 
-        # Combined reverse replays the primal stores and consumes its output seeds.
-        outputs = [torch.empty_like(y, memory_format=torch.contiguous_format) for y in ys]
-        if forward_mode:
-            doutputs = [torch.zeros_like(y) for y in outputs]
-        else:
-            doutputs = [dy.clone(memory_format=torch.contiguous_format) for dy in ys]
-        args = bind_args(tuple(inputs), tuple(outputs), tuple(dinputs), tuple(doutputs))
         with torch.accelerator.device_index(ys[0].device.index):
+            if forward_mode:
+                doutputs = tuple(torch.zeros_like(y, memory_format=torch.contiguous_format) for y in ys)
+            else:
+                # Combined reverse consumes its output seeds. Never clear the caller's cotangents.
+                doutputs = tuple(dy.clone(memory_format=torch.contiguous_format) for dy in ys)
+                inferred = _bind_unused_outputs(kernel, bind_args, tuple(inputs), tuple(dinputs), doutputs)
+                if inferred is not None:
+                    try:
+                        kernel[tuple(grid)](*inferred)
+                        return grads
+                    except _RequiredPrimal:
+                        # No kernel launched. Retry with ordinary output storage.
+                        pass
+            outputs = tuple(torch.empty_like(y, memory_format=torch.contiguous_format) for y in ys)
+            args = bind_args(tuple(inputs), outputs, tuple(dinputs), doutputs)
             kernel[tuple(grid)](*args)
-        return doutputs if forward_mode else grads
+        return list(doutputs) if forward_mode else grads
 
     @derivative.register_fake
     def fake(forward_mode, xs, ys, directions, positions, numbers, other, grid):

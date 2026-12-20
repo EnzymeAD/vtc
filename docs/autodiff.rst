@@ -119,6 +119,40 @@ For the vector-add kernel above:
    # The kernel sets output to x + y.
    # The kernel adds one to dx and dy, then clears doutput.
 
+When you need only gradients, use ``DuplicatedNoNeed(output, seed)`` for a
+write-only output. This reverse-mode activity still supplies a pointer pair.
+Enzyme omits the primal stores and preserves the ordinary seed semantics.
+For example, to repeat the gradient calculation without writing ``output``,
+
+.. code-block:: python
+
+   from vtc import DuplicatedNoNeed
+
+   dx.zero_()
+   dy.zero_()
+   doutput.fill_(1)
+   autodiff(add_kernel)[grid](
+       Duplicated(x, dx),
+       Duplicated(y, dy),
+       DuplicatedNoNeed(output, doutput),
+       Const(output.numel()),
+       BLOCK_SIZE=1024,
+   )
+
+VTC checks disjoint CUDA PyTorch storage for the no-need output against
+all other pointers, including gradient buffers and seeds. It verifies that
+the derivative TTIR has no uses of that primal pointer before launch.
+Attempts to omit a buffer still used by a load, an atomic or an unsupported
+address calculation fail. Use ``Duplicated`` when a kernel requires that
+storage or the caller needs the primal result.
+
+For a PyTorch launcher, ``vtc.torch.autograd`` automatically tries this
+activity for direct ``Duplicated(outputs[i], doutputs[i])`` pairs in a VTC
+reverse rule. If every output qualifies it avoids allocating full primal
+scratch buffers. Otherwise it uses ordinary output storage. The binder
+may be called twice and must be pure. Explicit ``arg_activities`` disable
+this inference.
+
 Reverse mode differentiates the TTIR entry function directly.
 It does not need ``tensor_shape``. The argument remains available for forward mode.
 The Enzyme-JAX build must include the Triton reverse rules and the
@@ -234,9 +268,9 @@ derivative and a launch-wide disjointness guarantee for argument 0,
      transform.apply_patterns.enzyme_triton.replay_immutable_load <function = "rev", noalias_args = [0]>
    } : !transform.any_op
 
-The other descriptors are ``detach_softmax_shift``, ``discard_output_store``
-and ``narrow_dot_inputs`` under the same prefix. A custom schedule must
-supply its own argument guarantees.
+The other descriptors are ``detach_softmax_shift`` and ``narrow_dot_inputs``
+under the same prefix. A custom schedule must supply its own argument
+guarantees.
 
 Per-kernel optimization options
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -250,13 +284,13 @@ Each configuration has a separate compilation cache entry.
    # Disjoint CUDA tensors can use automatic replay.
    reverse = autodiff(attention_stream)
 
-   # The caller needs only gradients and gives O its own unused storage.
-   gradients = autodiff(attention_stream, discard_output="O")
+   # The caller guarantees these inputs remain immutable.
+   reverse = autodiff(attention_stream, readonly_args=("K", "V"))
 
-Use the original kernel argument names. VTC resolves them after specialization
-and accounts for shadow arguments. For example, K and V become positions 2
-and 4 in ``(Q, dQ, K, dK, V, dV, O, dO)``. A single name or a sequence of
-names works for either pointer option.
+Use the original kernel argument names in ``readonly_args``. VTC resolves
+them after specialization and accounts for shadow arguments. For example,
+K and V become positions 2 and 4 in ``(Q, dQ, K, dK, V, dV, O, dO)``.
+You can pass a single name or a sequence of names.
 
 * ``readonly_args`` lets the reverse loop reload immutable input tiles,
   eliminating matching tapes. Unmatched loops keep their original tapes.
@@ -264,10 +298,6 @@ names works for either pointer option.
   cannot establish disjointness, for example with packed read-only inputs.
   The compiler rejects visible writes through those pointers. The caller must
   rule out writes through aliases or other programs for the entire launch.
-* ``discard_output`` removes stores to write-only primal outputs after combined
-  reverse AD. Supply the same buffers and output seeds as usual. Every
-  discarded output must be unobserved and disjoint from all live memory.
-  The compiler rejects reads, escapes and atomics through those pointers.
 * ``allow_fp16_dot=True`` permits rounding selected promoted dot inputs to FP16
   in the combined reverse kernel. Accumulation stays in FP32. This can
   underflow, overflow or change gradients. Check the input and cotangent
@@ -278,7 +308,7 @@ names works for either pointer option.
   This option works with both ``fwddiff`` and ``autodiff``. VTC also runs
   ``remove-unnecessary-enzyme-ops`` after forward AD to remove the marker.
 
-The first three options require combined reverse mode.
+The first two options require combined reverse mode.
 
 Use the pinned compiler wheel for both modes. A missing default pass fails
 compilation even for kernels without a tape.

@@ -7,6 +7,9 @@ Both [default pipelines](docs/autodiff.rst#choosing-the-ad-pass-pipeline) run
 `enzyme-triton-opt` before and after differentiation.
 Reverse AD automatically reloads eligible immutable inputs on disjoint
 CUDA PyTorch storage. Pass `auto_replay=False` to disable this optimization.
+Use `vtc.DuplicatedNoNeed(output, seed)` for a disjoint, write-only output
+when you need only the gradients. Use `vtc.Duplicated(output, seed)` to keep
+the primal result.
 For masked operations with invalid values on inactive lanes, enable strong
 zero with `vtc.autodiff(kernel, strong_zero=True)`. This option is off by
 default in both modes.
@@ -16,7 +19,7 @@ default in both modes.
 VTC requires the Triton-enabled `enzyme-ad` wheel pinned in
 [`pyproject.toml`](pyproject.toml). To build it, activate your Python
 environment and run these commands from the VTC checkout. Git, Bazel and
-the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/3f9d1afcdb97d820a8f4c5dd8a616075d0c6423c/README.md#building-from-source)
+the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/861b2cd337f90326515ac1a7ab83c42517abac25/README.md#building-from-source)
 must already be installed.
 
 ```sh
@@ -38,7 +41,7 @@ If you have the matching compiler wheel, skip the build and run
 ### Build the compiler from Git
 
 The [installer](scripts/install_enzyme.py) shallow-clones
-[`vim/triton-ad-wheel` at `3f9d1afcd`](https://github.com/EnzymeAD/Enzyme-JAX/commit/3f9d1afcdb97d820a8f4c5dd8a616075d0c6423c),
+[`vim/triton-ad-wheel` at `861b2cd33`](https://github.com/EnzymeAD/Enzyme-JAX/commit/861b2cd337f90326515ac1a7ab83c42517abac25),
 which pins Enzyme [`d937e3dcd`](https://github.com/EnzymeAD/Enzyme/commit/d937e3dcd4bf54bee2bd227daf1ec70e38f974ed).
 It builds `//:wheel` for the running Python and installs the wheel into
 that same environment. The checkout is cached under `$XDG_CACHE_HOME/vtc`
@@ -76,7 +79,10 @@ def square(x):
 ```
 
 In reverse mode PyTorch supplies the output seeds and VTC returns the accumulated
-input gradients. In forward mode PyTorch supplies the input tangents and VTC
+input gradients. VTC automatically tries to omit writes and full scratch buffers
+for outputs paired directly with their seeds as above. If the derivative needs
+a primal buffer, VTC retries with ordinary scratch. Keep binders pure and use
+outputs only for metadata and argument binding. In forward mode PyTorch supplies the input tangents and VTC
 returns the output tangents. Integer and scalar inputs have `None` derivative
 slots. Use `vtc.Const` for inactive tensor pointers. The grid can be a tuple
 or a callable accepting the launcher's arguments. Omit the JVP rule for
