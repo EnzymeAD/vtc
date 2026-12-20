@@ -46,7 +46,7 @@ def reference(a, b, mask, scale=0.5):
     return torch.where(mask != 0, a.sin() * b * scale, a.sin())
 
 
-@pytest.mark.parametrize("case", ["inferred", "needs_primal", "view", "configured"])
+@pytest.mark.parametrize("case", ["inferred", "explicit", "needs_primal", "view", "configured"])
 def test_torch_vjp_output_binding(monkeypatch, case):
     @triton.jit
     def kernel(out, x, n: tl.constexpr):
@@ -58,7 +58,7 @@ def test_torch_vjp_output_binding(monkeypatch, case):
     sizes = []
 
     def run(*args, grid, warmup, **kwargs):
-        _, _, bound, flat, _, activity = diff._flatten_args(args, kwargs)
+        _, _, bound, flat, borrowed, activity = diff._flatten_args(args, kwargs)
         output, seed = flat["out"]
         x, dx = flat["x"]
         assert flat["n"] == (x.numel(),)
@@ -67,6 +67,7 @@ def test_torch_vjp_output_binding(monkeypatch, case):
         sizes.append(output.numel())
         if activity[0] == "enzyme_dupnoneed":
             assert output.numel() == 1
+            assert borrowed == (() if case == "explicit" else ("out",))
             if case == "needs_primal":
                 raise vtc._autodiff._RequiredPrimal("still used")
         else:
@@ -78,19 +79,20 @@ def test_torch_vjp_output_binding(monkeypatch, case):
 
     def bind(inputs, outputs, dinputs, doutputs):
         output = outputs[0].view_as(inputs[0]) if case == "view" else outputs[0]
-        return vtc.Duplicated(output, doutputs[0]), vtc.Duplicated(inputs[0], dinputs[0])
+        pair = vtc.DuplicatedNoNeed if case == "explicit" else vtc.Duplicated
+        return pair(output, doutputs[0]), vtc.Duplicated(inputs[0], dinputs[0])
 
     @vtc.torch.autograd(grid=(1,), vjp=(scheduled, bind))
     def square(x):
         return x.square()
 
     x = torch.arange(8.0, requires_grad=True)
-    seed = torch.arange(16.0)[::2]
+    seed = torch.arange(16.0)[::2] if case == "inferred" else torch.arange(8.0)
     original = seed.clone()
     dx, = torch.autograd.grad(square(x), x, seed)
     torch.testing.assert_close(seed, original)
     torch.testing.assert_close(dx, 2 * x * seed)
-    assert sizes == {"inferred": [1], "needs_primal": [1, 8], "view": [8], "configured": [8]}[case]
+    assert sizes == {"inferred": [1], "explicit": [1], "needs_primal": [1, 8], "view": [8], "configured": [8]}[case]
 
 
 def test_torch_inference_requires_direct_pairs():
@@ -103,6 +105,34 @@ def test_torch_inference_requires_direct_pairs():
     assert infer(lambda xs, ys, dxs, dys: (vtc.Duplicated(ys[0], dys[0]), vtc.Const(ys[0]))) is None
     assert infer(lambda *args: pytest.fail("unexpected bind"), kernel=blend_kernel) is None
     assert infer(lambda *args: pytest.fail("unexpected bind"), kernel=vtc.fwddiff(blend_kernel)) is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_borrowed_seed_launch_checks(monkeypatch):
+    from triton.backends.nvidia.driver import CudaLauncher
+
+    a, b = (torch.randn(35, device="cuda", requires_grad=True) for _ in range(2))
+    mask = torch.arange(35, device="cuda", dtype=torch.int32) % 2
+    y = reverse_only(a, b, mask)
+    expected = torch.where(mask != 0, a * b * 0.5, a)
+    launch = CudaLauncher.__call__
+    seeds = []
+
+    def capture(self, *args):
+        # The derivative starts with the output placeholder and its seed.
+        seeds.append(args[10].data_ptr())
+        return launch(self, *args)
+
+    monkeypatch.setattr(CudaLauncher, "__call__", capture)
+    aligned = torch.randn_like(a)
+    unaligned = torch.randn(36, device="cuda")[1:]
+    assert unaligned.is_contiguous() and unaligned.data_ptr() % 16
+    for seed in (aligned, a.detach(), unaligned, aligned):
+        before = seed.clone()
+        grads = torch.autograd.grad(y, (a, b), seed, retain_graph=True)
+        assert (seeds[-1] == seed.data_ptr()) == (seed is aligned)
+        torch.testing.assert_close(seed, before)
+        torch.testing.assert_close(grads, torch.autograd.grad(expected, (a, b), before, retain_graph=True))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

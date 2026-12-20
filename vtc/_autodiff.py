@@ -52,8 +52,11 @@ class DuplicatedNoNeed(Duplicated):
     """Active, disjoint write-only output whose primal result is unused in reverse mode."""
 
 
+@dataclass(frozen=True)
 class _InferredOutput(DuplicatedNoNeed):
     """The torch binder has paired an output placeholder with its seed."""
+
+    borrow_seed: bool
 
 
 class _RequiredPrimal(RuntimeError):
@@ -115,6 +118,7 @@ class _DiffSpec:
     pass_pipeline: str | None = None
     opt: _TritonOpt = _TritonOpt()
     strong_zero: bool = False
+    dead_shadow_args: tuple[int, ...] = ()
 
     def no_need_args(self) -> dict[int, str]:
         """Map derivative ABI positions to primal output names after specialization."""
@@ -223,6 +227,8 @@ def _build_enzyme_module(
         # Differentiate the TTIR entry directly. The call wrapper supports forward mode only.
         diff_name = _derivative_func_name(spec.mode, entry_name)
         pass_arg = f"infn={entry_name} outfn={diff_name} argTys={','.join(arg_activities)} {mode_options}"
+        if spec.dead_shadow_args:
+            pass_arg += f" dead-shadow-args={','.join(map(str, spec.dead_shadow_args))}"
         return ttir, pass_arg
 
     stablehlo_types = [_stablehlo_type(ty, ttir, spec.tensor_shape) for ty in signature]
@@ -407,6 +413,44 @@ class _PipelineStagesHook(Protocol):
                  capability: Any, /) -> tuple[str, str] | None: ...
 
 
+def _record_output_uses(mod, spec: _DiffSpec, metadata) -> None:
+    """Cache proofs for the final derivative, including on disk cache hits."""
+    outputs = spec.no_need_args()
+    if not outputs:
+        return
+    fn = mod.get_function(mod.get_entry_func_name())
+    num_shadows = sum(activity != "enzyme_const" for activity in spec.arg_activities)
+    if fn.get_num_args() != len(spec.runtime_arg_names) + num_shadows:
+        raise _RequiredPrimal("Unexpected DuplicatedNoNeed derivative signature")
+    unused = {fn.args(index).id(): name for index, name in outputs.items()}
+    candidates = {spec.runtime_arg_names[i] for i in spec.dead_shadow_args}
+    readonly = {fn.args(i + 1).id(): name for i, name in outputs.items() if name in candidates}
+    parents = {}
+    unsafe = set()
+
+    def check_uses(op):
+        for i in range(op.get_num_operands()):
+            ptr = op.get_operand(i).id()
+            unused.pop(ptr, None)
+            if not readonly or (i == 0 and op.get_name() == "tt.load"):
+                continue
+            if i == 0 and op.get_name() in {
+                    "tt.addptr", "tt.splat", "tt.broadcast", "tt.expand_dims", "tt.trans", "tt.reshape"}:
+                parents[op.get_result(0).id()] = ptr
+            else:
+                unsafe.add(ptr)
+
+    mod.walk(check_uses)
+    # Trace every write, escape and unknown use back to its argument,
+    # independently of the order in which nested regions were visited.
+    for ptr in unsafe:
+        while ptr in parents:
+            ptr = parents[ptr]
+        readonly.pop(ptr, None)
+    metadata["vtc_unused_outputs"] = list(unused.values())
+    metadata["vtc_readonly_seeds"] = list(readonly.values())
+
+
 def _compose_pipeline_hook(previous_hook: _PipelineStagesHook | None, spec: _DiffSpec) -> _PipelineStagesHook:
 
     def autodiff_stages_hook(
@@ -436,21 +480,7 @@ def _compose_pipeline_hook(previous_hook: _PipelineStagesHook | None, spec: _Dif
 
         def custom_ttir(src: Any, metadata: dict[str, Any]) -> Any:
             mod = _differentiate_ttir_module(original_ttir(src, metadata), spec)
-            if outputs := spec.no_need_args():
-                # Only an unused primal is safe to replace with a placeholder.
-                # Store the proof with the binary, including on disk cache hits.
-                fn = mod.get_function(mod.get_entry_func_name())
-                num_shadows = sum(activity != "enzyme_const" for activity in spec.arg_activities)
-                if fn.get_num_args() != len(spec.runtime_arg_names) + num_shadows:
-                    raise _RequiredPrimal("Unexpected DuplicatedNoNeed derivative signature")
-                unused = {fn.args(index).id(): name for index, name in outputs.items()}
-
-                def check_uses(op):
-                    for i in range(op.get_num_operands()):
-                        unused.pop(op.get_operand(i).id(), None)
-
-                mod.walk(check_uses)
-                metadata["vtc_unused_outputs"] = list(unused.values())
+            _record_output_uses(mod, spec, metadata)
             return mod
 
         stages["ttir"] = custom_ttir
@@ -510,8 +540,14 @@ def _flatten_arg(arg: Any, configured_activity: str | None) -> tuple[Any, tuple[
     if isinstance(arg, _InferredOutput):
         # Preserve shape and strides through binding and Triton heuristics.
         # Use disjoint storage for the actual pointer passed to the kernel.
-        placeholder = arg.dval.new_empty(())
-        return placeholder, (placeholder, arg.dval), "enzyme_dupnoneed"
+        output, seed = arg.val, arg.dval
+        if (seed.device != output.device or seed.dtype != output.dtype or seed.shape != output.shape
+                or not seed.is_contiguous()):
+            raise _RequiredPrimal("Expected a contiguous cotangent matching the inferred output")
+        placeholder = output.new_empty(())
+        if not arg.borrow_seed:
+            seed = seed.clone()
+        return placeholder, (placeholder, seed), "enzyme_dupnoneed"
     if isinstance(arg, Duplicated):
         no_need = isinstance(arg, DuplicatedNoNeed) or configured_activity == "enzyme_dupnoneed"
         return arg.val, (arg.val, arg.dval), "enzyme_dupnoneed" if no_need else "enzyme_dup"
@@ -531,8 +567,8 @@ def _flatten_arg(arg: Any, configured_activity: str | None) -> tuple[Any, tuple[
 
 
 def _noalias_args(arg_names: Sequence[str], specialization, flat_args: dict[str, tuple[Any, ...]],
-                  device: int, opt: _TritonOpt) -> tuple[int, ...]:
-    """Return disjoint primal indices in the derivative ABI for this launch."""
+                  device: int, opt: _TritonOpt, seed_names: Sequence[str] = ()) -> tuple[int, ...]:
+    """Return disjoint primal and candidate seed indices for this launch."""
     torch = sys.modules.get("torch")
     if torch is None:
         return ()
@@ -555,6 +591,8 @@ def _noalias_args(arg_names: Sequence[str], specialization, flat_args: dict[str,
             continue
         if name not in opt.readonly_args:
             candidates.append(index)
+        if name in seed_names:
+            candidates.append(index + 1)
         for value in args:
             if (type(value) not in (torch.Tensor, torch.nn.Parameter) or value.device.type != "cuda"
                     or value.device.index != device or value.layout != torch.strided or value.is_nested):
@@ -669,6 +707,7 @@ class _AutodiffKernel:
 
         flat_args_by_name = {}
         primal_bound_args = {}
+        seed_names = []
         activities = []
         for idx, name in enumerate(arg_names):
             arg = bound.arguments[name]
@@ -681,13 +720,15 @@ class _AutodiffKernel:
                     raise TypeError("DuplicatedNoNeed requires reverse mode")
                 if name in self._opt.readonly_args:
                     raise ValueError(f"DuplicatedNoNeed output {name!r} cannot also be listed in readonly_args")
+                if isinstance(arg, _InferredOutput) and arg.borrow_seed:
+                    seed_names.append(name)
             bound.arguments[name] = compile_arg
             # Launch metadata callbacks should see the original shape.
             primal_bound_args[name] = arg.val if isinstance(arg, _InferredOutput) else compile_arg
             flat_args_by_name[name] = flat_args
             activities.append(activity)
         compile_kwargs.update(bound.kwargs)
-        return bound.args, compile_kwargs, primal_bound_args, flat_args_by_name, arg_names, tuple(activities)
+        return bound.args, compile_kwargs, primal_bound_args, flat_args_by_name, tuple(seed_names), tuple(activities)
 
     @staticmethod
     def _patch_launcher_signature(
@@ -722,7 +763,8 @@ class _AutodiffKernel:
         from triton.runtime.driver import driver
 
         _load_enzyme()
-        compile_args, compile_kwargs, bound_args, flat_args_by_name, arg_names, activities = self._flatten_args(
+        arg_names = tuple(self._kernel.arg_names)
+        compile_args, compile_kwargs, bound_args, flat_args_by_name, seed_names, activities = self._flatten_args(
             args, kwargs)
         device = cast(GPUDriver, driver.active).get_current_device()
         # Reuse the same binder as JITFunction.run so arguments specialized to
@@ -751,15 +793,19 @@ class _AutodiffKernel:
             pass_pipeline=self._pass_pipeline,
             opt=self._opt,
             strong_zero=self._strong_zero,
+            # Enzyme indexes primal arguments after constexpr specialization.
+            dead_shadow_args=tuple(i for i, name in enumerate(runtime_arg_names) if name in seed_names),
         )
         outputs = spec.no_need_args()
+        seeds = {i + 1: name for i, name in outputs.items() if name in seed_names}
+        indices = ()
         if self._auto_replay or outputs:
-            indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, self._opt)
+            indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, self._opt, seed_names)
             for index, name in outputs.items():
                 if index not in indices:
                     raise _RequiredPrimal(f"DuplicatedNoNeed output {name!r} requires disjoint CUDA tensor storage")
             if self._auto_replay:
-                replay = tuple(i for i in indices if i not in outputs)
+                replay = tuple(i for i in indices if i not in outputs and i not in seeds)
                 if replay:
                     spec = replace(spec, opt=replace(self._opt, noalias_args=replay))
 
@@ -773,6 +819,14 @@ class _AutodiffKernel:
 
         if warmup:
             return kernel
+
+        for index, name in seeds.items():
+            # The shadow inherits the aligned placeholder's specialization.
+            # A contiguous view can still have an unaligned storage offset.
+            placeholder, seed = flat_args_by_name[name]
+            if (index not in indices or seed.data_ptr() % 16
+                    or name not in getattr(kernel.metadata, "vtc_readonly_seeds", ())):
+                flat_args_by_name[name] = (placeholder, seed.clone())
 
         if callable(grid):
             grid = grid(bound_args)

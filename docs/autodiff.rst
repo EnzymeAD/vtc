@@ -153,6 +153,20 @@ scratch buffers. Otherwise it uses ordinary output storage. The binder
 may be called twice and must be pure. Explicit ``arg_activities`` disable
 this inference.
 
+For these direct pairs, VTC also tells Enzyme that the caller does not
+observe the outgoing shadow. If the clear is unnecessary inside the
+pullback, Enzyme can omit it and its associated barrier. VTC borrows a
+contiguous incoming cotangent only when the final derivative TTIR uses
+its pointer exclusively for address calculations and loads. Each launch
+checks alignment and disjoint storage, including other seeds. Otherwise
+VTC uses a private copy. The caller's cotangent stays intact in either
+case. Ordinary non-atomic output stores must be race-free across the grid.
+
+To keep seed consumption in the generated kernel while omitting the
+primal output, bind ``DuplicatedNoNeed(outputs[i], doutputs[i])``
+explicitly. The PyTorch wrapper supplies a private seed. Direct
+``vtc.autodiff`` launches retain their ordinary seed-clearing semantics.
+
 Reverse mode differentiates the TTIR entry function directly.
 It does not need ``tensor_shape``. The argument remains available for forward mode.
 The Enzyme-JAX build must include the Triton reverse rules and the

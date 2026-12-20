@@ -234,6 +234,9 @@ def test_auto_replay_checks_all_pointer_arguments():
     assert candidates(out=(out, weight.data_ptr())) == ()
     assert candidates(weight=(torch.empty(64),)) == ()
     assert candidates(weight=(weight[:0],)) == ()
+    assert _noalias_args(names, specialization, args, device, _TritonOpt(), ("out",)) == (0, 3, 4, 5)
+    shared = args | {"weight": (seed[16:],)}
+    assert _noalias_args(names, specialization, shared, device, _TritonOpt(), ("out",)) == (0, 4)
 
 
 @pytest.mark.parametrize("mode", ["ForwardMode", "ReverseModeCombined"])
@@ -247,13 +250,13 @@ def test_autodiff_mode_and_arguments(mode):
     diff = autodiff(kernel, mode=mode)
     assert diff.primal is kernel
     assert diff._mode == mode
-    args, kwargs, bound, flat, names, activities = diff._flatten_args(
+    args, kwargs, bound, flat, seeds, activities = diff._flatten_args(
         (Duplicated(x, dx), ), {"scale": Const(2.0), "output": Duplicated(output, seed), "BLOCK": 128, "num_warps": 4})
     assert args == (x, 2.0, output, 128)
     assert kwargs == {"num_warps": 4}
     assert bound == {"x": x, "scale": 2.0, "output": output, "BLOCK": 128}
     assert flat == {"x": (x, dx), "scale": (2.0, ), "output": (output, seed), "BLOCK": (128, )}
-    assert names == ("x", "scale", "output", "BLOCK")
+    assert seeds == ()
     assert activities == ("enzyme_dup", "enzyme_const", "enzyme_dup", "enzyme_const")
 
 
@@ -550,6 +553,37 @@ def test_reverse_duplicated_no_need_detects_readback(fresh_triton_cache):
         for _ in range(2):  # The proof must survive a disk cache hit.
             compiled = triton.compile(source, target=GPUTarget("cuda", 80, 32))
             assert compiled.metadata.vtc_unused_outputs == []
+
+
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+def test_dead_shadows_specialize_and_cache_per_output(fresh_triton_cache):
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    @triton.jit
+    def two_outputs(x, BLOCK: tl.constexpr, y, n, z):
+        i = tl.arange(0, BLOCK)
+        v = tl.load(x + i)
+        tl.store(y + i, v * v, i < n)
+        tl.store(z + i, v)
+        tl.store(z + i, v * v, i < n)
+
+    signature = {"x": "*fp32", "y": "*fp32", "n": "i32", "z": "*fp32"}
+    source = ASTSource(two_outputs, signature=signature, constexprs={"BLOCK": 64})
+    activities = ("enzyme_dup", "enzyme_const", "enzyme_dupnoneed", "enzyme_const", "enzyme_dupnoneed")
+    ordinary = _DiffSpec("ReverseModeCombined", tuple(two_outputs.arg_names), activities, tuple(signature),
+                         _enzyme_version(), None, False)
+    # BLOCK drops out of the primal signature. In the derivative, the
+    # interleaved shadows for y and z are arguments 3 and 6.
+    inferred = replace(ordinary, dead_shadow_args=(1, 3))
+    assert _pipeline_cache_key(ordinary) != _pipeline_cache_key(inferred)
+    for spec in (ordinary, inferred, ordinary, inferred):
+        with _autodiff_pipeline(spec):
+            compiled = triton.compile(source, target=GPUTarget("cuda", 80, 32))
+        assert compiled.metadata.vtc_unused_outputs == ["y", "z"]
+        assert compiled.metadata.vtc_readonly_seeds == (["y"] if spec is inferred else [])
+        # The two writes to z must both consume their adjoints.
+        assert compiled.asm["ttir"].count("tt.store ") == (2 if spec is inferred else 3)
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

@@ -9,7 +9,9 @@ from itertools import count
 import torch
 from triton.runtime.autotuner import Heuristics
 
-from ._autodiff import Const, Duplicated, _AutodiffKernel, _InferredOutput, _RequiredPrimal, _REVERSE_MODE
+from ._autodiff import (
+    Const, Duplicated, DuplicatedNoNeed, _AutodiffKernel, _InferredOutput, _RequiredPrimal, _REVERSE_MODE,
+)
 
 
 _op_ids = count()
@@ -23,17 +25,18 @@ def _bind_unused_outputs(kernel, bind_args, inputs, dinputs, doutputs):
             or kernel._configured_arg_activities is not None):
         return None
 
-    # Use the contiguous seed copies for output metadata while binding. Only
+    # Use the contiguous seeds for output metadata while binding. Only
     # direct pairs can be replaced with disjoint placeholders at launch.
     outputs = tuple(dy.detach() for dy in doutputs)
     pending = {id(y): dy for y, dy in zip(outputs, doutputs)}
     known = {id(x) for x in (*inputs, *dinputs)}
     args = []
     for arg in bind_args(inputs, outputs, dinputs, doutputs):
-        if type(arg) is Duplicated and id(arg.val) in pending:
+        if type(arg) in (Duplicated, DuplicatedNoNeed) and id(arg.val) in pending:
             if arg.dval is not pending.pop(id(arg.val)):
                 return None
-            args.append(_InferredOutput(arg.val, arg.dval))
+            # Explicit DuplicatedNoNeed keeps the ordinary seed-clearing rule.
+            args.append(_InferredOutput(arg.val, arg.dval, borrow_seed=type(arg) is Duplicated))
             continue
         values = ((arg.val, arg.dval) if isinstance(arg, Duplicated) else
                   (arg.val,) if isinstance(arg, Const) else (arg,))
@@ -51,7 +54,8 @@ def autograd(launcher=None, *, grid: Iterable[int] | Callable[..., Iterable[int]
     (inputs, outputs, dinputs, doutputs) and returns arguments in kernel order.
     The binder must be pure. Use output buffers only for metadata and binding.
     A VTC reverse rule can omit scratch and primal stores for write-only
-    outputs bound as Duplicated(outputs[i], doutputs[i]).
+    outputs bound as Duplicated(outputs[i], doutputs[i]). If the compiled
+    derivative only reads the seed, VTC can borrow a disjoint cotangent.
     Inputs include scalar parameters and defaults, in signature order. Inactive
     integer and scalar inputs have None shadows. Tensor inputs must be contiguous,
     real, read-only and on the same device. Each output is a fresh contiguous
@@ -90,8 +94,9 @@ def autograd(launcher=None, *, grid: Iterable[int] | Callable[..., Iterable[int]
             if forward_mode:
                 doutputs = tuple(torch.zeros_like(y, memory_format=torch.contiguous_format) for y in ys)
             else:
-                # Combined reverse consumes its output seeds. Never clear the caller's cotangents.
-                doutputs = tuple(dy.clone(memory_format=torch.contiguous_format) for dy in ys)
+                # The caller owns these cotangents. Only pass one through to
+                # the kernel when VTC verifies it is read-only before launch.
+                doutputs = tuple(dy.resolve_neg().contiguous() for dy in ys)
                 inferred = _bind_unused_outputs(kernel, bind_args, tuple(inputs), tuple(dinputs), doutputs)
                 if inferred is not None:
                     try:
@@ -100,6 +105,7 @@ def autograd(launcher=None, *, grid: Iterable[int] | Callable[..., Iterable[int]
                     except _RequiredPrimal:
                         # No kernel launched. Retry with ordinary output storage.
                         pass
+                doutputs = tuple(dy.clone(memory_format=torch.contiguous_format) for dy in ys)
             outputs = tuple(torch.empty_like(y, memory_format=torch.contiguous_format) for y in ys)
             args = bind_args(tuple(inputs), outputs, tuple(dinputs), doutputs)
             kernel[tuple(grid)](*args)

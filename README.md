@@ -19,7 +19,7 @@ default in both modes.
 VTC requires the Triton-enabled `enzyme-ad` wheel pinned in
 [`pyproject.toml`](pyproject.toml). To build it, activate your Python
 environment and run these commands from the VTC checkout. Git, Bazel and
-the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/94a436a65f728fb026230707b5e5b80264926a5e/README.md#building-from-source)
+the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/5f7e45d40b6cc057dfc20fd309ef724727376044/README.md#building-from-source)
 must already be installed.
 
 ```sh
@@ -41,8 +41,8 @@ If you have the matching compiler wheel, skip the build and run
 ### Build the compiler from Git
 
 The [installer](scripts/install_enzyme.py) shallow-clones
-[`vim/triton-ad-wheel` at `94a436a65`](https://github.com/EnzymeAD/Enzyme-JAX/commit/94a436a65f728fb026230707b5e5b80264926a5e),
-which pins Enzyme [`d937e3dcd`](https://github.com/EnzymeAD/Enzyme/commit/d937e3dcd4bf54bee2bd227daf1ec70e38f974ed).
+[`vim/triton-ad-wheel` at `5f7e45d40`](https://github.com/EnzymeAD/Enzyme-JAX/commit/5f7e45d40b6cc057dfc20fd309ef724727376044),
+which pins Enzyme [`9ff085c86`](https://github.com/EnzymeAD/Enzyme/commit/9ff085c86b17bfd1166d6e901c57385f04e2eb21).
 It builds `//:wheel` for the running Python and installs the wheel into
 that same environment. The checkout is cached under `$XDG_CACHE_HOME/vtc`
 (default `~/.cache/vtc`). Use `--source-dir PATH` to reuse a clean checkout
@@ -81,8 +81,10 @@ def square(x):
 In reverse mode PyTorch supplies the output seeds and VTC returns the accumulated
 input gradients. VTC automatically tries to omit writes and full scratch buffers
 for outputs paired directly with their seeds as above. If the derivative needs
-a primal buffer, VTC retries with ordinary scratch. Keep binders pure and use
-outputs only for metadata and argument binding. In forward mode PyTorch supplies the input tangents and VTC
+a primal buffer, VTC retries with ordinary scratch. The wrapper borrows aligned,
+disjoint, contiguous cotangents when the compiled pullback only reads them.
+Otherwise it supplies private copies. Keep binders pure and use outputs only
+for metadata and argument binding. In forward mode PyTorch supplies the input tangents and VTC
 returns the output tangents. Integer and scalar inputs have `None` derivative
 slots. Use `vtc.Const` for inactive tensor pointers. The grid can be a tuple
 or a callable accepting the launcher's arguments. Omit the JVP rule for
