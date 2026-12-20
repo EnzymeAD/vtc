@@ -21,12 +21,22 @@ __all__ = ["Const", "Duplicated", "autodiff", "fwddiff"]
 _FORWARD_MODE = "ForwardMode"
 _REVERSE_MODE = "ReverseModeCombined"
 _WRAP = "enzyme-wrap{...}"
-_TAPE_LOWERING = ",lower-enzyme-triton,canonicalize"
-_DEFAULT_PIPELINES = {
-    _FORWARD_MODE: f"enzyme-triton-opt,{_WRAP},canonicalize,enzyme-triton-opt",
-    _REVERSE_MODE: (f"enzyme-triton-opt,{_WRAP},canonicalize,remove-unnecessary-enzyme-ops,"
-                    f"canonicalize,enzyme-triton-opt{_TAPE_LOWERING}"),
-}
+_OPT = "enzyme-triton-opt"
+
+
+def _enzyme_pipeline(mode: str, *, detach_softmax_shift: bool = False, post_ad: str = _OPT) -> str:
+    pre_ad = _OPT + ("{detach-softmax-shift=true}" if detach_softmax_shift else "")
+    passes = [pre_ad, _WRAP, "canonicalize"]
+    # Detaching the shift introduces enzyme.ignore_derivatives in either mode.
+    if mode == _REVERSE_MODE or detach_softmax_shift:
+        passes.extend(("remove-unnecessary-enzyme-ops", "canonicalize"))
+    passes.append(post_ad)
+    if mode == _REVERSE_MODE:
+        passes.extend(("lower-enzyme-triton", "canonicalize"))
+    return ",".join(passes)
+
+
+_DEFAULT_PIPELINES = {mode: _enzyme_pipeline(mode) for mode in (_FORWARD_MODE, _REVERSE_MODE)}
 
 
 @dataclass(frozen=True)
@@ -41,6 +51,44 @@ class Const:
 
 
 @dataclass(frozen=True)
+class _TritonOpt:
+    detach_softmax_shift: bool = False
+    readonly_args: tuple[str, ...] = ()
+    discard_output: tuple[str, ...] = ()
+    allow_fp16_dot: bool = False
+
+    @property
+    def has_post_ad_options(self) -> bool:
+        return bool(self.readonly_args or self.discard_output or self.allow_fp16_dot)
+
+    def post_ad(self, diff_name: str, runtime_names: Sequence[str], signature: Sequence[str],
+                activities: Sequence[str]) -> str:
+        if not self.has_post_ad_options:
+            return _OPT
+
+        # The derivative interleaves primal and shadow arguments. Triton drops
+        # constexprs, including scalars specialized at launch.
+        pointers = {}
+        index = 0
+        for name, ty, activity in zip(runtime_names, signature, activities, strict=True):
+            if _is_pointer_signature_type(ty):
+                pointers[name] = str(index)
+            index += 2 if activity == "enzyme_dup" else 1
+
+        options = [f"function={diff_name}"]
+        for option, names in (("readonly-args", self.readonly_args), ("discard-output", self.discard_output)):
+            if not names:
+                continue
+            for name in names:
+                if name not in pointers:
+                    raise TypeError(f"{option} requires a runtime pointer argument, got {name!r}")
+            options.append(f"{option}={','.join(pointers[name] for name in names)}")
+        if self.allow_fp16_dot:
+            options.append("allow-fp16-dot=true")
+        return f"{_OPT}{{{' '.join(options)}}}"
+
+
+@dataclass(frozen=True)
 class _DiffSpec:
     mode: str
     arg_names: tuple[str, ...]
@@ -50,15 +98,15 @@ class _DiffSpec:
     tensor_shape: tuple[int, ...] | None
     keep_temps: bool
     pass_pipeline: str | None = None
+    opt: _TritonOpt = _TritonOpt()
 
-    @property
-    def pipeline(self) -> str:
-        return _DEFAULT_PIPELINES[self.mode] if self.pass_pipeline is None else self.pass_pipeline
-
-    @property
-    def key_material(self) -> str:
-        return repr((self.mode, self.arg_names, self.arg_activities, self.runtime_arg_names, self.enzyme_version,
-                     self.tensor_shape, self.keep_temps, self.pass_pipeline))
+    def pipeline(self, diff_name: str, signature: Sequence[str], activities: Sequence[str]) -> str:
+        if self.pass_pipeline is not None:
+            return self.pass_pipeline
+        if self.opt == _TritonOpt():
+            return _DEFAULT_PIPELINES[self.mode]
+        post_ad = self.opt.post_ad(diff_name, self.runtime_arg_names, signature, activities)
+        return _enzyme_pipeline(self.mode, detach_softmax_shift=self.opt.detach_softmax_shift, post_ad=post_ad)
 
 
 def _load_enzyme():
@@ -282,7 +330,8 @@ def _run_enzyme(mod, spec: _DiffSpec):
     if spec.keep_temps:
         _write_temp_mlir(wrapper, "triton-enzyme-in-")
     enzyme_call = _load_enzyme()
-    pipeline = spec.pipeline.replace(_WRAP, f"enzyme-wrap{{{pass_arg}}}")
+    diff_name = _derivative_func_name(spec.mode, entry_name)
+    pipeline = spec.pipeline(diff_name, signature, arg_activities).replace(_WRAP, f"enzyme-wrap{{{pass_arg}}}")
     try:
         _, output = enzyme_call.run_pass_pipeline([], wrapper, pipeline)
     except ValueError as exc:
@@ -293,7 +342,6 @@ def _run_enzyme(mod, spec: _DiffSpec):
                        "'python scripts/install_enzyme.py' from the VTC checkout.")
         raise RuntimeError(f"Enzyme-JAX failed while differentiating Triton TTIR:\n{detail}") from exc
 
-    diff_name = _derivative_func_name(spec.mode, entry_name)
     diff_func = _make_public(_find_tt_func(output, diff_name))
     # Keep the location aliases used by the extracted function.
     locations = "\n".join(line for line in output.splitlines() if line.startswith("#loc"))
@@ -312,7 +360,7 @@ def _run_enzyme(mod, spec: _DiffSpec):
 
 def _pipeline_cache_key(spec: _DiffSpec) -> tuple[str, str]:
     source = Path(__file__).read_text()
-    key = f"triton-autodiff:{spec.key_material}:{source}"
+    key = f"triton-autodiff:{spec!r}:{source}"
     return key, hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
@@ -451,7 +499,8 @@ def _normalize_activities(arg_activities: Iterable[str | None] | None) -> tuple[
 class _AutodiffKernel:
 
     def __init__(self, kernel, *, mode: str, arg_activities: Iterable[str | None] | None,
-                 tensor_shape: int | Sequence[int] | None, keep_temps: bool, pass_pipeline: str | None):
+                 tensor_shape: int | Sequence[int] | None, keep_temps: bool, pass_pipeline: str | None,
+                 opt: _TritonOpt):
         self._kernel = kernel
         if mode not in (_FORWARD_MODE, _REVERSE_MODE):
             raise ValueError(f"Unsupported Triton autodiff mode {mode!r}. "
@@ -462,6 +511,16 @@ class _AutodiffKernel:
                 raise TypeError("pass_pipeline must be an MLIR pass pipeline string")
             if pass_pipeline.count(_WRAP) != 1:
                 raise ValueError(f"pass_pipeline must contain exactly one {_WRAP}")
+            if opt != _TritonOpt():
+                raise ValueError("pass_pipeline replaces the default pipeline and cannot take EnzymeTritonOpt options")
+        if mode != _REVERSE_MODE and opt.has_post_ad_options:
+            raise ValueError("readonly_args, discard_output and allow_fp16_dot require reverse mode")
+        if set(opt.discard_output).intersection(opt.readonly_args):
+            raise ValueError("discard_output cannot also be listed in readonly_args")
+        for name in opt.readonly_args + opt.discard_output:
+            if name not in kernel.arg_names:
+                raise ValueError(f"Unknown Triton kernel argument {name!r} for EnzymeTritonOpt")
+        self._opt = opt
         self._pass_pipeline = pass_pipeline
         self._configured_arg_activities = _normalize_activities(arg_activities)
         if isinstance(tensor_shape, int):
@@ -569,6 +628,7 @@ class _AutodiffKernel:
             tensor_shape=self._tensor_shape,
             keep_temps=self._keep_temps,
             pass_pipeline=self._pass_pipeline,
+            opt=self._opt,
         )
 
         with _autodiff_pipeline(spec):
@@ -607,11 +667,18 @@ class _AutodiffKernel:
         return lambda *args, **kwargs: self.run(*args, grid=grid, warmup=False, **kwargs)
 
 
-class _DiffOptions(TypedDict, total=False):
+class _ForwardOptions(TypedDict, total=False):
     arg_activities: Iterable[str | None] | None
     tensor_shape: int | Sequence[int] | None
     keep_temps: bool
     pass_pipeline: str | None
+    detach_softmax_shift: bool
+
+
+class _DiffOptions(_ForwardOptions, total=False):
+    readonly_args: Sequence[str]
+    discard_output: Sequence[str]
+    allow_fp16_dot: bool
 
 
 _KernelDecorator = Callable[[JITFunction[Any]], _AutodiffKernel]
@@ -633,6 +700,10 @@ def autodiff(
     tensor_shape: int | Sequence[int] | None = None,
     keep_temps: bool = False,
     pass_pipeline: str | None = None,
+    detach_softmax_shift: bool = False,
+    readonly_args: Sequence[str] = (),
+    discard_output: Sequence[str] = (),
+    allow_fp16_dot: bool = False,
 ) -> _AutodiffKernel | _KernelDecorator:
     """Differentiate a kernel. The default mode is ``ReverseModeCombined``.
 
@@ -645,10 +716,24 @@ def autodiff(
     Use ``Const(value)`` for scalar arguments and inactive pointers in reverse mode.
     By default Triton optimizes the primal and the public derivative TTIR.
     Within Enzyme-JAX, enzyme-triton-opt runs before and after differentiation.
+    Use ``detach_softmax_shift=True`` to detach a finite row's softmax shift.
+    In reverse mode, ``readonly_args`` names immutable inputs that can be reloaded.
+    ``discard_output`` names disjoint, write-only, unused primal output buffers.
+    ``allow_fp16_dot=True`` permits rounding selected dot inputs to FP16.
+    These options preserve the default passes. Both numerical options can
+    change gradients and require validation for the kernel's input range.
     To replace this sequence, pass an Enzyme-JAX MLIR pipeline
     string with ``enzyme-wrap{...}`` at the point where AD should run. Triton
     fills in the entry, mode and argument activities for each specialization.
     """
+
+    if not isinstance(allow_fp16_dot, bool) or not isinstance(detach_softmax_shift, bool):
+        raise TypeError("allow_fp16_dot and detach_softmax_shift must be booleans")
+
+    def names(args: Sequence[str]) -> tuple[str, ...]:
+        return (args,) if isinstance(args, str) else tuple(dict.fromkeys(args))
+
+    opt = _TritonOpt(detach_softmax_shift, names(readonly_args), names(discard_output), allow_fp16_dot)
 
     def decorator(fn: JITFunction[Any]) -> _AutodiffKernel:
         return _AutodiffKernel(
@@ -658,6 +743,7 @@ def autodiff(
             tensor_shape=tensor_shape,
             keep_temps=keep_temps,
             pass_pipeline=pass_pipeline,
+            opt=opt,
         )
 
     if kernel is None:
@@ -666,18 +752,20 @@ def autodiff(
 
 
 @overload
-def fwddiff(kernel: JITFunction[Any], **kwargs: Unpack[_DiffOptions]) -> _AutodiffKernel: ...
+def fwddiff(kernel: JITFunction[Any], **kwargs: Unpack[_ForwardOptions]) -> _AutodiffKernel: ...
 
 
 @overload
-def fwddiff(kernel: None = None, **kwargs: Unpack[_DiffOptions]) -> _KernelDecorator: ...
+def fwddiff(kernel: None = None, **kwargs: Unpack[_ForwardOptions]) -> _KernelDecorator: ...
 
 
-def fwddiff(kernel: JITFunction[Any] | None = None, **kwargs: Unpack[_DiffOptions]) -> _AutodiffKernel | _KernelDecorator:
+def fwddiff(kernel: JITFunction[Any] | None = None,
+            **kwargs: Unpack[_ForwardOptions]) -> _AutodiffKernel | _KernelDecorator:
     """Differentiate a kernel in ``ForwardMode``.
 
     Use this function as a decorator or pass a JIT kernel directly.
     Use ``Duplicated(primal, tangent)`` for each active argument.
-    This accepts the same ``pass_pipeline`` option as ``autodiff``.
+    This accepts the same ``detach_softmax_shift`` and ``pass_pipeline``
+    options as ``autodiff``.
     """
     return autodiff(kernel, mode=_FORWARD_MODE, **kwargs)
