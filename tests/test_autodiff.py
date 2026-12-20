@@ -1,5 +1,6 @@
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -116,8 +117,9 @@ def test_reverse_autodiff_module_and_launcher_signature():
     assert options == ("infn=kernel outfn=revdiffekernel argTys=enzyme_dup,enzyme_const,enzyme_dup "
                        "mode=ReverseModeCombined")
     forward = replace(spec, mode="ForwardMode")
-    assert spec.pipeline.endswith("remove-unnecessary-enzyme-ops,canonicalize,lower-enzyme-triton,canonicalize")
-    assert "lower-enzyme-triton" not in forward.pipeline
+    assert spec.pipeline == ("enzyme-triton-opt,enzyme-wrap{...},canonicalize,remove-unnecessary-enzyme-ops,"
+                             "canonicalize,enzyme-triton-opt,lower-enzyme-triton,canonicalize")
+    assert forward.pipeline == "enzyme-triton-opt,enzyme-wrap{...},canonicalize,enzyme-triton-opt"
     assert replace(spec, pass_pipeline="enzyme-wrap{...}").pipeline == "enzyme-wrap{...}"
     assert _pipeline_cache_key(spec) != _pipeline_cache_key(forward)
     # An explicit Enzyme-only pipeline bypasses the native TTIR optimizer.
@@ -129,6 +131,27 @@ def test_reverse_autodiff_module_and_launcher_signature():
                                                           spec.runtime_arg_names)
         assert names == spec.runtime_arg_names
         assert compiled.src.signature == {0: "*fp32", 1: "*fp32", 2: "fp32", 3: "*fp32", 4: "*fp32"}
+
+
+@pytest.mark.parametrize("mode, missing", [
+    ("ForwardMode", "enzyme-triton-opt"),
+    ("ReverseModeCombined", "enzyme-triton-opt"),
+    ("ReverseModeCombined", "lower-enzyme-triton"),
+])
+def test_missing_default_pass_requires_pinned_wheel(monkeypatch, mode, missing):
+    pointers = ("x", "out")
+    spec = _DiffSpec(mode, pointers, ("enzyme_dup", "enzyme_dup"), pointers, "old-version", (1,), False)
+    module = Mock()
+    module.str_nodebug.return_value = (
+        "module { tt.func public @kernel(%x: !tt.ptr<f32>, %out: !tt.ptr<f32>) { tt.return } }")
+    module.get_entry_func_name.return_value = "kernel"
+    module.get_function_signature.return_value = ("*f32", "*f32")
+    run = Mock(side_effect=ValueError(f"'{missing}' does not refer to a registered pass or pass pipeline"))
+    monkeypatch.setattr(vtc._autodiff, "_load_enzyme", lambda: SimpleNamespace(run_pass_pipeline=run))
+    with pytest.raises(RuntimeError, match="scripts/install_enzyme.py") as error:
+        vtc._autodiff._run_enzyme(module, spec)
+    assert missing in str(error.value)
+    run.assert_called_once()
 
 
 def test_reverse_autodiff_rejects_active_scalar():
@@ -254,20 +277,8 @@ def test_scratch_allocator_restored_on_failure():
         _allocation._allocator.reset(token)
 
 
-@pytest.fixture
-def tape_lowering():
-    if not _has_enzyme():
-        pytest.skip("Enzyme-JAX is required for Triton autodiff")
-    try:
-        _load_enzyme().run_pass_pipeline([], "module {}", "lower-enzyme-triton")
-    except ValueError as exc:
-        if "'lower-enzyme-triton' does not refer to a registered pass" in str(exc):
-            pytest.skip("Older Enzyme-JAX wheel without tape lowering")
-        raise
-
-
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
-def test_reverse_loop_unbounded(tape_lowering, fresh_triton_cache):
+def test_reverse_loop_unbounded(fresh_triton_cache):
     @triton.jit
     def sine(x, out, n):
         idx = tl.arange(0, 64)
@@ -283,7 +294,7 @@ def test_reverse_loop_unbounded(tape_lowering, fresh_triton_cache):
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
 @pytest.mark.parametrize("static", [True, False])
-def test_reverse_loop_tape(static, tape_lowering, fresh_triton_cache):
+def test_reverse_loop_tape(static, fresh_triton_cache):
     from triton.runtime import _allocation
 
     @triton.jit

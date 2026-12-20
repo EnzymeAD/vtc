@@ -23,8 +23,9 @@ _REVERSE_MODE = "ReverseModeCombined"
 _WRAP = "enzyme-wrap{...}"
 _TAPE_LOWERING = ",lower-enzyme-triton,canonicalize"
 _DEFAULT_PIPELINES = {
-    _FORWARD_MODE: f"{_WRAP},canonicalize",
-    _REVERSE_MODE: f"{_WRAP},canonicalize,remove-unnecessary-enzyme-ops,canonicalize{_TAPE_LOWERING}",
+    _FORWARD_MODE: f"enzyme-triton-opt,{_WRAP},canonicalize,enzyme-triton-opt",
+    _REVERSE_MODE: (f"enzyme-triton-opt,{_WRAP},canonicalize,remove-unnecessary-enzyme-ops,"
+                    f"canonicalize,enzyme-triton-opt{_TAPE_LOWERING}"),
 }
 
 
@@ -64,8 +65,8 @@ def _load_enzyme():
     try:
         return import_module("enzyme_ad.jax.enzyme_call")
     except ImportError as exc:
-        raise RuntimeError("Triton autodiff requires an Enzyme-JAX wheel built with Triton support. "
-                           "Install the wheel with 'python -m pip install /path/to/enzyme_ad-*.whl'.") from exc
+        raise RuntimeError("Triton autodiff requires VTC's pinned Enzyme-JAX wheel. "
+                           "Run 'python scripts/install_enzyme.py' from the VTC checkout.") from exc
 
 
 @functools.cache
@@ -285,19 +286,12 @@ def _run_enzyme(mod, spec: _DiffSpec):
     try:
         _, output = enzyme_call.run_pass_pipeline([], wrapper, pipeline)
     except ValueError as exc:
-        # Older Triton-enabled wheels can still differentiate tape-free kernels.
-        if (spec.mode != _REVERSE_MODE or spec.pass_pipeline is not None
-                or "'lower-enzyme-triton' does not refer to a registered pass" not in str(exc)):
-            # Enzyme-JAX also wraps pass diagnostics in a generic parse error.
-            detail = str(exc).split("Pipeline failed:", 1)[-1].strip()
-            raise RuntimeError(f"Enzyme-JAX failed while differentiating Triton TTIR:\n{detail}") from exc
-        try:
-            _, output = enzyme_call.run_pass_pipeline([], wrapper, pipeline.removesuffix(_TAPE_LOWERING))
-        except ValueError as legacy_error:
-            raise RuntimeError(f"Enzyme-JAX failed while differentiating Triton TTIR:\n{legacy_error}") from legacy_error
-        if "memref.alloc" in output:
-            raise RuntimeError("This reverse kernel requires a tape. Install a Triton-enabled Enzyme-JAX wheel "
-                               "with the lower-enzyme-triton pass.") from exc
+        # Enzyme-JAX also wraps pass diagnostics in a generic parse error.
+        detail = str(exc).split("Pipeline failed:", 1)[-1].strip()
+        if spec.pass_pipeline is None and "does not refer to a registered pass" in detail:
+            detail += ("\nInstall VTC's pinned Enzyme-JAX wheel by running "
+                       "'python scripts/install_enzyme.py' from the VTC checkout.")
+        raise RuntimeError(f"Enzyme-JAX failed while differentiating Triton TTIR:\n{detail}") from exc
 
     diff_name = _derivative_func_name(spec.mode, entry_name)
     diff_func = _make_public(_find_tt_func(output, diff_name))
@@ -650,6 +644,7 @@ def autodiff(
     The kernel adds input gradients and clears output seeds at stored addresses.
     Use ``Const(value)`` for scalar arguments and inactive pointers in reverse mode.
     By default Triton optimizes the primal and the public derivative TTIR.
+    Within Enzyme-JAX, enzyme-triton-opt runs before and after differentiation.
     To replace this sequence, pass an Enzyme-JAX MLIR pipeline
     string with ``enzyme-wrap{...}`` at the point where AD should run. Triton
     fills in the entry, mode and argument activities for each specialization.

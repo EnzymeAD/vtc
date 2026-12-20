@@ -3,6 +3,8 @@
 vtc differentiates Triton kernels at the MLIR level with Enzyme. It exposes
 `vtc.fwddiff(kernel)` for forward mode and `vtc.autodiff(kernel)` for combined
 reverse mode. Both take the same launch grid as the original Triton kernel.
+Both [default pipelines](docs/autodiff.rst#choosing-the-ad-pass-pipeline) run
+`enzyme-triton-opt` before and after differentiation.
 Code using the Triton fork can change
 `from triton.experimental import Const, Duplicated, autodiff, fwddiff` to
 `from vtc import Const, Duplicated, autodiff, fwddiff`.
@@ -12,7 +14,7 @@ Code using the Triton fork can change
 VTC requires the Triton-enabled `enzyme-ad` wheel pinned in
 [`pyproject.toml`](pyproject.toml). To build it, activate your Python
 environment and run these commands from the VTC checkout. Git, Bazel and
-the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/c8a41701ce2fc172d83c8363538f56a6fe2812f4/README.md#building-from-source)
+the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/42184cb64104a7b3f6fc6d72dd6d1b4f189f70ed/README.md#building-from-source)
 must already be installed.
 
 ```sh
@@ -34,7 +36,7 @@ If you have the matching compiler wheel, skip the build and run
 ### Build the compiler from Git
 
 The [installer](scripts/install_enzyme.py) shallow-clones
-[`vim/triton-ad-wheel` at `c8a41701c`](https://github.com/EnzymeAD/Enzyme-JAX/commit/c8a41701ce2fc172d83c8363538f56a6fe2812f4),
+[`vim/triton-ad-wheel` at `42184cb64`](https://github.com/EnzymeAD/Enzyme-JAX/commit/42184cb64104a7b3f6fc6d72dd6d1b4f189f70ed),
 which pins Enzyme [`33b9b8214`](https://github.com/EnzymeAD/Enzyme/commit/33b9b821473a7dfc44d51552a91063f24c1ded8d).
 It builds `//:wheel` for the running Python and installs the wheel into
 that same environment. The checkout is cached under `$XDG_CACHE_HOME/vtc`

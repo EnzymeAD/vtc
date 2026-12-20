@@ -143,8 +143,8 @@ where differentiation should happen. vtc fills in its options from the
 specialized kernel signature and the activities supplied at launch. All other
 text goes to the MLIR pass manager, including ordinary pass options in braces.
 
-By default the same TTIR optimizer runs on the primal before Enzyme and on
-the extracted public derivative. It runs inlining, canonicalization, Triton
+By default VTC runs Triton's TTIR optimizer on the primal before Enzyme and
+on the extracted public derivative. It runs inlining, canonicalization, Triton
 combine and broadcast reordering, CSE, sparse conditional constant propagation,
 generic and Triton LICM, loop-aware CSE, annotated loop unrolling, a final
 canonicalization and CSE, and dead symbol elimination. Triton's ordinary
@@ -157,16 +157,52 @@ custom Enzyme pipeline. The default and custom versions use separate cache
 entries. If a pass reads an external file, include its content hash in the
 filename.
 
-For a custom reverse pipeline that needs a tape, include the lowering and
-cleanup explicitly. The default reverse Enzyme sequence is
+Inside Enzyme-JAX, both modes run ``enzyme-triton-opt`` before differentiation
+and again on the cleaned-up derivative. Reverse mode runs the second pass
+before lowering any remaining tapes to global scratch. The
+default reverse pipeline is
 
 .. code-block:: text
 
-   enzyme-wrap{...},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,lower-enzyme-triton,canonicalize
+   enzyme-triton-opt,enzyme-wrap{...},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt,lower-enzyme-triton,canonicalize
 
-In forward mode the inner Enzyme pipeline is ``enzyme-wrap{...},canonicalize``.
-To run a custom Enzyme pass
-specifically on the primal TTIR before forward AD, nest it inside
+The default forward pipeline is
+
+.. code-block:: text
+
+   enzyme-triton-opt,enzyme-wrap{...},canonicalize,enzyme-triton-opt
+
+The optimizer folds sums along the unit axis created by ``tt.expand_dims``,
+including the second reduction in a broadcast pullback. It preserves gradient accumulation,
+the precision of dot products and all input snapshots by default.
+
+For a reverse kernel with immutable inputs, you can replace the **second**
+``enzyme-triton-opt`` in a custom pipeline with, for example,
+
+.. code-block:: text
+
+   enzyme-triton-opt{function=revdiffeattention_stream readonly-args=2,4}
+
+This example refers to the generated signature
+``(Q, dQ, K, dK, V, dV, O, dO)``. The zero-based indices designate K and V.
+The compiler can replay matching loads from those arguments during the
+reverse loop, eliminating the corresponding tapes. Only use this option
+if the memory remains unchanged throughout the launch, including through
+aliases or writes by other programs. The compiler rejects visible writes
+through the designated arguments. The caller must rule out hidden aliases.
+Unmatched loops keep their original tapes.
+
+The experimental ``allow-fp16-dot=true`` option also requires a named function.
+It permits rounding FP32 inputs of selected promoted dot products to FP16
+while accumulating in FP32. This can change gradients, especially when the
+cotangent is very small. Validate it on your workload before using it.
+
+Use the pinned compiler wheel for both modes. A missing default pass fails
+compilation even for kernels without a tape.
+
+For a custom reverse pipeline that needs a tape, include the lowering and
+cleanup explicitly. To run a custom Enzyme pass specifically on the primal
+TTIR before forward AD, nest it inside
 ``enzymexla_tt_ext.module(builtin.module(...))`` to reach the Triton module
 in the forward call wrapper. The `scheduled softmax benchmark <https://github.com/vimarsh6739/vtc-bench/blob/main/benchmarks/ttir_study/scheduled_softmax.py>`_ demonstrates both JVP and VJP.
 
