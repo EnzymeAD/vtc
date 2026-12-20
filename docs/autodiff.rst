@@ -127,8 +127,7 @@ reserves scratch space per Triton program for the loop's constant trip count
 or a proven upper bound. Each program reads only the iterations it executed.
 For example, a loop over ``range(tl.minimum(n, 4))`` that saves one 64-element
 FP32 tile per iteration reserves 1 KiB per program, even if ``n`` is smaller.
-Compilation fails when the pass cannot bound the tape. Older Enzyme-JAX
-wheels can still differentiate kernels that need no tape.
+Compilation fails when the pass cannot bound the tape.
 
 Triton requests scratch at launch. vtc respects an allocator registered with
 ``triton.set_allocator``. Otherwise it uses PyTorch on the current device for
@@ -177,12 +176,14 @@ passes must leave it self-contained and preserve its launch signature.
 Installation
 ------------
 
-From the vtc checkout, install the package alongside a Triton-enabled
-Enzyme-JAX wheel built for the Python and JAX versions in your environment.
+VTC requires the Triton-enabled Enzyme-JAX build pinned in
+``pyproject.toml``. Follow the Git and Bazel build steps in the README or
+point pip at a directory containing the matching wheel for your Python
+version and platform. Run from the VTC checkout.
 
 .. code-block:: bash
 
-   python -m pip install . /path/to/enzyme_ad-*.whl
+   python -m pip install --find-links /path/to/wheels .
 
 vtc calls ``enzyme_ad.jax.enzyme_call.run_pass_pipeline`` to transform the
 TTIR. Enzyme-JAX is loaded when you first use autodiff. The wheel's Python

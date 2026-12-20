@@ -9,23 +9,31 @@ Code using the Triton fork can change
 
 ## Install
 
-Install a Triton-enabled Enzyme-JAX wheel built for your Python environment,
-then install vtc from this checkout. The `torch` extra installs PyTorch.
-The `test` extra includes both PyTorch and pytest.
+VTC requires the exact Triton-enabled `enzyme-ad` build pinned in
+[`pyproject.toml`](pyproject.toml). With the matching wheel for your
+Python version and platform, run this command from the VTC checkout.
 
 ```sh
-python -m pip install /path/to/enzyme_ad-*.whl
-python -m pip install -e '.[test]'
+python -m pip install --find-links /path/to/wheels -e .
 ```
 
-For the benchmark stack, install the matching Triton-enabled wheel and
-select the `staging` extra. It pins the compiler build used for the benchmark
-run, including the Enzyme revision. The wheel is built from
-[`vim/triton-ad-wheel` at `c8a41701c`](https://github.com/EnzymeAD/Enzyme-JAX/commit/c8a41701ce2fc172d83c8363538f56a6fe2812f4)
-with Enzyme [`33b9b8214`](https://github.com/EnzymeAD/Enzyme/commit/33b9b821473a7dfc44d51552a91063f24c1ded8d).
+Use `-e '.[torch]'` to include PyTorch or `-e '.[test]'` for PyTorch and pytest.
+
+### Build the compiler from Git
+
+Enzyme-JAX builds its wheel with Bazel. The staging branch has no pip
+build backend. To reproduce the pinned wheel, check out
+[`vim/triton-ad-wheel` at `c8a41701c`](https://github.com/EnzymeAD/Enzyme-JAX/commit/c8a41701ce2fc172d83c8363538f56a6fe2812f4),
+which pins Enzyme [`33b9b8214`](https://github.com/EnzymeAD/Enzyme/commit/33b9b821473a7dfc44d51552a91063f24c1ded8d).
+With the [build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/c8a41701ce2fc172d83c8363538f56a6fe2812f4/README.md#building-from-source)
+installed, run from the VTC checkout.
 
 ```sh
-python -m pip install /path/to/enzyme_ad-0.0.10+vtc.703c2eaca.33b9b8214-*.whl -e '.[staging,test]'
+git clone --branch vim/triton-ad-wheel https://github.com/EnzymeAD/Enzyme-JAX.git ../Enzyme-JAX-triton-ad
+git -C ../Enzyme-JAX-triton-ad checkout --detach c8a41701ce2fc172d83c8363538f56a6fe2812f4
+py_version=$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+(cd ../Enzyme-JAX-triton-ad && bazel build --repo_env=HERMETIC_PYTHON_VERSION="$py_version" //:wheel)
+python -m pip install --find-links ../Enzyme-JAX-triton-ad/bazel-bin -e .
 ```
 
 ## Use with PyTorch
