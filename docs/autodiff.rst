@@ -144,8 +144,32 @@ and retain the outer mask.
 Loop tapes in reverse mode
 --------------------------
 
-When the pullback needs values from earlier loop iterations, the default
-reverse pipeline uses Enzyme-JAX's ``lower-enzyme-triton`` pass. The pass
+The default reverse pipeline can reload a tile from an immutable input
+when the pullback needs it. For example, a loop that sums squared tiles can
+read each tile again in reverse order, avoiding a copy in global scratch.
+This optimization is called replay.
+
+On each launch and warmup, VTC checks the CUDA storage ranges of all PyTorch
+tensor arguments, including inactive pointers, gradient buffers and seeds.
+Only inputs with disjoint storage qualify for automatic replay. The compiler
+also checks for writes and pointer escapes and must be able to reconstruct
+the original load. Views sharing storage keep their tapes even if the views
+cover different elements. If VTC cannot inspect every pointer, it skips
+automatic replay for that launch.
+
+VTC specializes on the eligible argument positions. Replacing a tensor with
+another allocation can reuse the same compiled kernel. Introducing an alias
+can select a different specialization. Launch through the VTC wrapper to
+repeat these checks. A compiled Triton kernel returned by ``warmup`` requires
+the same disjointness guarantees if launched directly.
+
+Use ``autodiff(kernel, auto_replay=False)`` to disable automatic replay,
+including for kernels with external writes that VTC cannot observe.
+As with ordinary Triton launches, keep accesses within the supplied storage
+and prevent concurrent writes to inputs during the launch.
+
+For remaining tapes the reverse pipeline uses Enzyme-JAX's
+``lower-enzyme-triton`` pass. The pass
 reserves scratch space per Triton program for the loop's constant trip count
 or a proven upper bound. Each program reads only the iterations it executed.
 For example, a loop over ``range(tl.minimum(n, 4))`` that saves one 64-element
@@ -193,8 +217,26 @@ The default forward pipeline is
    enzyme-triton-opt,enzyme-wrap{...},canonicalize,enzyme-triton-opt
 
 The optimizer folds sums along the unit axis created by ``tt.expand_dims``,
-including the second reduction in a broadcast pullback. It preserves gradient accumulation,
-the precision of dot products and all input snapshots by default.
+including the second reduction in a broadcast pullback. It preserves gradient
+accumulation and the precision of dot products by default. VTC passes any
+disjoint argument positions to the post-AD ``enzyme-triton-opt`` invocation
+as ``noalias-args``. Each phase applies all selected patterns together in
+one greedy rewrite per kernel.
+
+Transform schedules can use the same patterns in a single
+``transform.apply_patterns`` block. For example, given a handle to the
+derivative and a launch-wide disjointness guarantee for argument 0,
+
+.. code-block:: text
+
+   transform.apply_patterns to %derivative {
+     transform.apply_patterns.enzyme_triton.fold_expanded_sum
+     transform.apply_patterns.enzyme_triton.replay_immutable_load <function = "rev", noalias_args = [0]>
+   } : !transform.any_op
+
+The other descriptors are ``detach_softmax_shift``, ``discard_output_store``
+and ``narrow_dot_inputs`` under the same prefix. A custom schedule must
+supply its own argument guarantees.
 
 Per-kernel optimization options
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -205,11 +247,11 @@ Each configuration has a separate compilation cache entry.
 
 .. code-block:: python
 
-   # K and V are immutable for this entire launch.
-   reverse = autodiff(attention_stream, readonly_args=("K", "V"))
+   # Disjoint CUDA tensors can use automatic replay.
+   reverse = autodiff(attention_stream)
 
    # The caller needs only gradients and gives O its own unused storage.
-   gradients = autodiff(attention_stream, readonly_args=("K", "V"), discard_output="O")
+   gradients = autodiff(attention_stream, discard_output="O")
 
 Use the original kernel argument names. VTC resolves them after specialization
 and accounts for shadow arguments. For example, K and V become positions 2
@@ -218,6 +260,8 @@ names works for either pointer option.
 
 * ``readonly_args`` lets the reverse loop reload immutable input tiles,
   eliminating matching tapes. Unmatched loops keep their original tapes.
+  This explicit promise works even with ``auto_replay=False`` or when VTC
+  cannot establish disjointness, for example with packed read-only inputs.
   The compiler rejects visible writes through those pointers. The caller must
   rule out writes through aliases or other programs for the entire launch.
 * ``discard_output`` removes stores to write-only primal outputs after combined
@@ -244,7 +288,8 @@ Replacing the pipeline
 
 ``pass_pipeline`` replaces the complete Enzyme-JAX pass sequence for one
 ``autodiff`` or ``fwddiff`` kernel and skips VTC's two extra native TTIR
-optimization steps. Triton's ordinary backend TTIR stage still runs.
+optimization steps and automatic replay. Triton's ordinary backend TTIR stage
+still runs.
 An explicit pipeline cannot be combined with the ``enzyme-triton-opt`` options above.
 Write the literal ``enzyme-wrap{...}`` where differentiation should happen.
 VTC fills in the specialized kernel signature, launch activities and

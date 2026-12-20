@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -19,6 +21,7 @@ from vtc._autodiff import (
     _build_enzyme_module,
     _enzyme_version,
     _load_enzyme,
+    _noalias_args,
     _pipeline_cache_key,
     _scratch_allocator,
     autodiff,
@@ -128,6 +131,14 @@ def test_reverse_optimization_options(monkeypatch):
         "remove-unnecessary-enzyme-ops,canonicalize,"
         "enzyme-triton-opt{function=revdiffespecialized readonly-args=3,4 discard-output=6 allow-fp16-dot=true},"
         "lower-enzyme-triton,canonicalize")
+    inferred = replace(spec, opt=replace(spec.opt, noalias_args=(0,)))
+    pre, post = inferred.pipeline("revdiffespecialized", signature, runtime).split("enzyme-wrap{...}")
+    assert pre == "enzyme-triton-opt{detach-softmax-shift=true},"
+    assert post == (
+        ",canonicalize,remove-unnecessary-enzyme-ops,canonicalize,"
+        "enzyme-triton-opt{function=revdiffespecialized readonly-args=3,4 discard-output=6 "
+        "noalias-args=0 allow-fp16-dot=true},lower-enzyme-triton,canonicalize")
+    assert _pipeline_cache_key(spec) != _pipeline_cache_key(inferred)
     for name in ("BLOCK", "scale"):
         with pytest.raises(TypeError, match="runtime pointer"):
             replace(spec, opt=autodiff(kernel, readonly_args=name)._opt).pipeline("rev", signature, runtime)
@@ -166,6 +177,64 @@ def test_forward_optimization_options():
         autodiff(kernel, pass_pipeline="enzyme-wrap{...}", allow_fp16_dot=True)
     with pytest.raises(TypeError, match="booleans"):
         autodiff(kernel, allow_fp16_dot="false")
+
+
+def test_auto_replay_controls():
+    @triton.jit
+    def kernel(x):
+        pass
+
+    assert autodiff(kernel)._auto_replay
+    assert not fwddiff(kernel)._auto_replay
+    assert not autodiff(kernel, pass_pipeline="enzyme-wrap{...}")._auto_replay
+    explicit = autodiff(kernel, auto_replay=False, readonly_args="x")
+    assert not explicit._auto_replay
+    assert explicit._opt.readonly_args == ("x",)
+    with pytest.raises(TypeError, match="auto_replay"):
+        autodiff(kernel, auto_replay="false")
+
+
+def test_concurrent_pipelines_isolate_alias_specializations(monkeypatch):
+    monkeypatch.setattr(triton.knobs.runtime, "add_stages_inspection_hook", None)
+    taped = _DiffSpec("ReverseModeCombined", ("x",), ("enzyme_dup",), ("x",), "test", None, False)
+    replay = replace(taped, opt=_TritonOpt(noalias_args=(0,)))
+    started, entered = Event(), Event()
+
+    def compile_replay():
+        started.set()
+        with _autodiff_pipeline(replay):
+            entered.set()
+            return triton.knobs.runtime.add_stages_inspection_hook()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with _autodiff_pipeline(taped):
+            pending = pool.submit(compile_replay)
+            assert started.wait(5)
+            assert not entered.wait(0.1)
+            assert triton.knobs.runtime.add_stages_inspection_hook() == _pipeline_cache_key(taped)
+        assert pending.result(timeout=5) == _pipeline_cache_key(replay)
+    assert triton.knobs.runtime.add_stages_inspection_hook is None
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+def test_auto_replay_checks_all_pointer_arguments():
+    names = ("x", "BLOCK", "scale", "weight", "out")
+    specialization = [("*fp32", "D"), ("constexpr", 64), ("fp32", None), ("*fp32", "D"), ("*fp32", "D")]
+    device = torch.cuda.current_device()
+    x, dx, weight, out, seed = (torch.empty(64, device="cuda") for _ in range(5))
+    args = dict(x=(x, dx), BLOCK=(64,), scale=(1.5,), weight=(weight,), out=(out, seed))
+
+    def candidates(opt=_TritonOpt(), **overrides):
+        return _noalias_args(names, specialization, args | overrides, device, opt)
+
+    assert candidates() == (0, 3, 4)
+    assert candidates(_TritonOpt(readonly_args=("weight",), discard_output=("out",))) == (0,)
+    assert candidates(weight=(x[16:],)) == (4,)
+    assert candidates(weight=(dx[16:],)) == (0, 4)
+    assert candidates(out=(out, x)) == (3, 4)
+    assert candidates(out=(out, weight.data_ptr())) == ()
+    assert candidates(weight=(torch.empty(64),)) == ()
+    assert candidates(weight=(weight[:0],)) == ()
 
 
 @pytest.mark.parametrize("mode", ["ForwardMode", "ReverseModeCombined"])
@@ -390,6 +459,51 @@ def test_scratch_allocator_restored_on_failure():
         assert _allocation._allocator.get() is original
     finally:
         _allocation._allocator.reset(token)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("static", [True, False])
+def test_reverse_auto_replay_specializes_on_aliases(static, fresh_triton_cache):
+    @triton.jit
+    def sum_squares(x, out, count, STATIC: tl.constexpr):
+        offsets = tl.arange(0, 64)
+        total = tl.full((64,), 0.0, tl.float32)
+        if STATIC:
+            steps = 4
+        else:
+            steps = tl.minimum(count, 4)
+        for i in range(steps):
+            tile = tl.load(x + i * 64 + offsets)
+            total += tile * tile
+        tl.store(out + offsets, total)
+
+    def run(diff, inplace=False):
+        x = torch.linspace(-1.0, 1.0, 4 * 64, device="cuda").reshape(4, 64)
+        dx = torch.zeros_like(x)
+        out = x[1] if inplace else torch.empty_like(x[0])
+        dout = dx[1] if inplace else torch.empty_like(x[0])
+        dout.fill_(1)
+        n = 4 if static else 3
+        expected = x[:n].square().sum(0)
+        grad = 2 * x
+        grad[n:] = 0
+        compiled = diff[(1,)](Duplicated(x, dx), Duplicated(out, dout), Const(n), STATIC=static)
+        torch.testing.assert_close(out, expected)
+        torch.testing.assert_close(dx, grad)
+        return compiled
+
+    diff = autodiff(sum_squares)
+    replay = run(diff)
+    # The store overwrites a saved tile. A stale specialization would reload
+    # the result of the reduction in place of that tile during reverse AD.
+    taped = run(diff, inplace=True)
+    assert run(diff) is replay
+    assert replay.metadata.global_scratch_size == 0
+    assert taped.metadata.global_scratch_size == 4 * 64 * 4
+    assert run(autodiff(sum_squares, auto_replay=False)) is taped
+    explicit = run(autodiff(sum_squares, auto_replay=False, readonly_args="x"))
+    assert explicit.metadata.global_scratch_size == 0
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

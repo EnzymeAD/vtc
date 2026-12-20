@@ -6,12 +6,14 @@ import functools
 import hashlib
 import os
 import re
+import sys
 import tempfile
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
+from threading import RLock
 from typing import Any, Callable, Iterable, Protocol, Sequence, TypedDict, Unpack, cast, overload
 
 from triton import JITFunction, knobs
@@ -56,10 +58,11 @@ class _TritonOpt:
     readonly_args: tuple[str, ...] = ()
     discard_output: tuple[str, ...] = ()
     allow_fp16_dot: bool = False
+    noalias_args: tuple[int, ...] = ()
 
     @property
     def has_post_ad_options(self) -> bool:
-        return bool(self.readonly_args or self.discard_output or self.allow_fp16_dot)
+        return bool(self.readonly_args or self.discard_output or self.allow_fp16_dot or self.noalias_args)
 
     def post_ad(self, diff_name: str, runtime_names: Sequence[str], signature: Sequence[str],
                 activities: Sequence[str]) -> str:
@@ -83,6 +86,8 @@ class _TritonOpt:
                 if name not in pointers:
                     raise TypeError(f"{option} requires a runtime pointer argument, got {name!r}")
             options.append(f"{option}={','.join(pointers[name] for name in names)}")
+        if self.noalias_args:
+            options.append(f"noalias-args={','.join(map(str, self.noalias_args))}")
         if self.allow_fp16_dot:
             options.append("allow-fp16-dot=true")
         return f"{_OPT}{{{' '.join(options)}}}"
@@ -415,16 +420,22 @@ def _compose_pipeline_hook(previous_hook: _PipelineStagesHook | None, spec: _Dif
     return autodiff_stages_hook
 
 
+_pipeline_lock = RLock()
+
+
 @contextmanager
 def _autodiff_pipeline(spec: _DiffSpec):
-    previous_hook = knobs.runtime.add_stages_inspection_hook
-    # Triton 3.9 calls this hook with zero or five arguments, but declares four.
-    hook = _compose_pipeline_hook(cast(_PipelineStagesHook | None, previous_hook), spec)
-    knobs.runtime.add_stages_inspection_hook = cast(knobs.PipelineStagesHook, hook)
-    try:
-        yield
-    finally:
-        knobs.runtime.add_stages_inspection_hook = previous_hook
+    # Triton's hook is process-global. Keep the same launch's alias facts
+    # installed from the cache lookup through compilation.
+    with _pipeline_lock:
+        previous_hook = knobs.runtime.add_stages_inspection_hook
+        # Triton 3.9 calls this hook with zero or five arguments, but declares four.
+        hook = _compose_pipeline_hook(cast(_PipelineStagesHook | None, previous_hook), spec)
+        knobs.runtime.add_stages_inspection_hook = cast(knobs.PipelineStagesHook, hook)
+        try:
+            yield
+        finally:
+            knobs.runtime.add_stages_inspection_hook = previous_hook
 
 
 @contextmanager
@@ -474,6 +485,53 @@ def _flatten_arg(arg: Any, configured_activity: str | None) -> tuple[Any, tuple[
     return arg, (arg, ), "enzyme_const"
 
 
+def _noalias_args(arg_names: Sequence[str], specialization, flat_args: dict[str, tuple[Any, ...]],
+                  device: int, opt: _TritonOpt) -> tuple[int, ...]:
+    """Return disjoint primal indices in the derivative ABI for this launch."""
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return ()
+
+    # A shadow, seed or inactive argument can alias an input. Compare entire
+    # storage intervals because the TTIR may index outside a tensor view.
+    spans = {}
+    candidates = []
+    index = 0
+    for name, (ty, _) in zip(arg_names, specialization, strict=True):
+        if ty == "constexpr":
+            continue
+        args = flat_args[name]
+        if not isinstance(ty, str):
+            return ()
+        if not _is_pointer_signature_type(ty):
+            if len(args) != 1 or type(args[0]) not in (int, float, bool):
+                return ()
+            index += 1
+            continue
+        if name not in opt.readonly_args and name not in opt.discard_output:
+            candidates.append(index)
+        for value in args:
+            if (type(value) not in (torch.Tensor, torch.nn.Parameter) or value.device.type != "cuda"
+                    or value.device.index != device or value.layout != torch.strided or value.is_nested):
+                return ()
+            storage = value.untyped_storage()
+            start = storage.data_ptr()
+            end = start + storage.nbytes()
+            if not start or not start <= value.data_ptr() < end:
+                return ()
+            spans[index] = (start, end)
+            index += 1
+
+    # Only the indices enter the compilation cache. EnzymeTritonOpt still
+    # has to prove the kernel never writes through a candidate.
+    disjoint = []
+    for i in candidates:
+        start, end = spans[i]
+        if all(i == j or end <= lo or hi <= start for j, (lo, hi) in spans.items()):
+            disjoint.append(i)
+    return tuple(disjoint)
+
+
 def _normalize_activity(activity: str | None) -> str | None:
     if activity is None:
         return None
@@ -502,7 +560,7 @@ class _AutodiffKernel:
 
     def __init__(self, kernel, *, mode: str, arg_activities: Iterable[str | None] | None,
                  tensor_shape: int | Sequence[int] | None, keep_temps: bool, pass_pipeline: str | None,
-                 opt: _TritonOpt, strong_zero: bool):
+                 opt: _TritonOpt, strong_zero: bool, auto_replay: bool):
         self._kernel = kernel
         if mode not in (_FORWARD_MODE, _REVERSE_MODE):
             raise ValueError(f"Unsupported Triton autodiff mode {mode!r}. "
@@ -523,6 +581,7 @@ class _AutodiffKernel:
             if name not in kernel.arg_names:
                 raise ValueError(f"Unknown Triton kernel argument {name!r} for EnzymeTritonOpt")
         self._opt = opt
+        self._auto_replay = auto_replay and mode == _REVERSE_MODE and pass_pipeline is None
         self._strong_zero = strong_zero
         self._pass_pipeline = pass_pipeline
         self._configured_arg_activities = _normalize_activities(arg_activities)
@@ -622,6 +681,11 @@ class _AutodiffKernel:
                 if activity != "enzyme_const" and name not in runtime_arg_names:
                     raise TypeError(
                         f"Triton reverse mode cannot differentiate constexpr argument {name!r}. Use Const instead.")
+        opt = self._opt
+        if self._auto_replay:
+            indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, opt)
+            if indices:
+                opt = replace(opt, noalias_args=indices)
         spec = _DiffSpec(
             mode=self._mode,
             arg_names=arg_names,
@@ -631,7 +695,7 @@ class _AutodiffKernel:
             tensor_shape=self._tensor_shape,
             keep_temps=self._keep_temps,
             pass_pipeline=self._pass_pipeline,
-            opt=self._opt,
+            opt=opt,
             strong_zero=self._strong_zero,
         )
 
@@ -681,6 +745,7 @@ class _ForwardOptions(TypedDict, total=False):
 
 
 class _DiffOptions(_ForwardOptions, total=False):
+    auto_replay: bool
     readonly_args: Sequence[str]
     discard_output: Sequence[str]
     allow_fp16_dot: bool
@@ -707,6 +772,7 @@ def autodiff(
     pass_pipeline: str | None = None,
     strong_zero: bool = False,
     detach_softmax_shift: bool = False,
+    auto_replay: bool = True,
     readonly_args: Sequence[str] = (),
     discard_output: Sequence[str] = (),
     allow_fp16_dot: bool = False,
@@ -726,7 +792,9 @@ def autodiff(
     By default Triton optimizes the primal and the public derivative TTIR.
     Within Enzyme-JAX, enzyme-triton-opt runs before and after differentiation.
     Use ``detach_softmax_shift=True`` to detach a finite row's softmax shift.
-    In reverse mode, ``readonly_args`` names immutable inputs that can be reloaded.
+    Reverse mode automatically reloads eligible read-only tiles from disjoint
+    CUDA PyTorch tensors. Set ``auto_replay=False`` to skip this inference.
+    ``readonly_args`` independently promises that named inputs stay immutable.
     ``discard_output`` names disjoint, write-only, unused primal output buffers.
     ``allow_fp16_dot=True`` permits rounding selected dot inputs to FP16.
     These options preserve the default passes. Both numerical options can
@@ -738,6 +806,8 @@ def autodiff(
 
     if not isinstance(strong_zero, bool):
         raise TypeError("strong_zero must be a boolean")
+    if not isinstance(auto_replay, bool):
+        raise TypeError("auto_replay must be a boolean")
     if not isinstance(allow_fp16_dot, bool) or not isinstance(detach_softmax_shift, bool):
         raise TypeError("allow_fp16_dot and detach_softmax_shift must be booleans")
 
@@ -756,6 +826,7 @@ def autodiff(
             pass_pipeline=pass_pipeline,
             opt=opt,
             strong_zero=strong_zero,
+            auto_replay=auto_replay,
         )
 
     if kernel is None:
