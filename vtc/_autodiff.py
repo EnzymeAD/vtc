@@ -53,6 +53,11 @@ class DuplicatedNoNeed(Duplicated):
 
 
 @dataclass(frozen=True)
+class _ZeroedInput(Duplicated):
+    """A direct input paired with its new zeroed gradient by the torch binder."""
+
+
+@dataclass(frozen=True)
 class _InferredOutput(DuplicatedNoNeed):
     """The torch binder has paired an output placeholder with its seed."""
 
@@ -69,15 +74,24 @@ class Const:
 
 
 @dataclass(frozen=True)
+class _GradientRows:
+    zeroed_args: tuple[int, ...]
+    width_args: tuple[int, ...]
+    width: int
+    tiles: int
+
+
+@dataclass(frozen=True)
 class _TritonOpt:
     detach_softmax_shift: bool = False
     readonly_args: tuple[str, ...] = ()
     allow_fp16_dot: bool = False
     noalias_args: tuple[int, ...] = ()
+    gradient_rows: _GradientRows | None = None
 
     @property
     def has_post_ad_options(self) -> bool:
-        return bool(self.readonly_args or self.allow_fp16_dot or self.noalias_args)
+        return bool(self.readonly_args or self.allow_fp16_dot or self.noalias_args or self.gradient_rows)
 
     def post_ad(self, diff_name: str, runtime_names: Sequence[str], signature: Sequence[str],
                 activities: Sequence[str]) -> str:
@@ -87,10 +101,13 @@ class _TritonOpt:
         # The derivative interleaves primal and shadow arguments. Triton drops
         # constexprs, including scalars specialized at launch.
         pointers = {}
+        i32_args = set()
         index = 0
         for name, ty, activity in zip(runtime_names, signature, activities, strict=True):
             if _is_pointer_signature_type(ty):
                 pointers[name] = str(index)
+            elif ty == "i32":
+                i32_args.add(index)
             index += 1 if activity == "enzyme_const" else 2
 
         options = [f"function={diff_name}"]
@@ -101,6 +118,14 @@ class _TritonOpt:
             options.append(f"readonly-args={','.join(pointers[name] for name in self.readonly_args)}")
         if self.noalias_args:
             options.append(f"noalias-args={','.join(map(str, self.noalias_args))}")
+        if rows := self.gradient_rows:
+            options.append(f"zeroed-args={','.join(map(str, rows.zeroed_args))}")
+            widths = [str(i) for i in rows.width_args if i in i32_args]
+            if widths:
+                options.append(f"width-args={','.join(widths)}")
+            # Only the CUDA torch binder supplies this contract. Global
+            # FP32 atomic adds flush subnormals even in precise math mode.
+            options.extend((f"row-width={rows.width}", f"column-tiles={rows.tiles}", "fp32-atomic-ftz=true"))
         if self.allow_fp16_dot:
             options.append("allow-fp16-dot=true")
         return f"{_OPT}{{{' '.join(options)}}}"
@@ -567,8 +592,8 @@ def _flatten_arg(arg: Any, configured_activity: str | None) -> tuple[Any, tuple[
 
 
 def _noalias_args(arg_names: Sequence[str], specialization, flat_args: dict[str, tuple[Any, ...]],
-                  device: int, opt: _TritonOpt, seed_names: Sequence[str] = ()) -> tuple[int, ...]:
-    """Return disjoint primal and candidate seed indices for this launch."""
+                  device: int, opt: _TritonOpt, shadow_names: Sequence[str] = ()) -> tuple[int, ...]:
+    """Return disjoint primal and candidate shadow indices for this launch."""
     torch = sys.modules.get("torch")
     if torch is None:
         return ()
@@ -591,7 +616,7 @@ def _noalias_args(arg_names: Sequence[str], specialization, flat_args: dict[str,
             continue
         if name not in opt.readonly_args:
             candidates.append(index)
-        if name in seed_names:
+        if name in shadow_names:
             candidates.append(index + 1)
         for value in args:
             if (type(value) not in (torch.Tensor, torch.nn.Parameter) or value.device.type != "cuda"
@@ -613,6 +638,32 @@ def _noalias_args(arg_names: Sequence[str], specialization, flat_args: dict[str,
         if all(i == j or end <= lo or hi <= start for j, (lo, hi) in spans.items()):
             disjoint.append(i)
     return tuple(disjoint)
+
+
+def _gradient_rows(grid, positions: dict[str, int], flat_args: dict[str, tuple[Any, ...]],
+                   zeroed: tuple[str, ...], disjoint: tuple[int, ...]) -> _GradientRows | None:
+    """Recheck launch facts before cache lookup. Row count need not specialize the kernel."""
+    if (not isinstance(grid, tuple) or not 1 <= len(grid) <= 3
+            or any(type(g) is not int or not 0 < g < 2**31 for g in grid)
+            or (len(grid) == 3 and grid[2] != 1)):
+        return None
+
+    widths = {}
+    for name in zeroed:
+        index = positions[name] + 1
+        dx = flat_args[name][1]
+        if (index in disjoint and dx.ndim and dx.is_contiguous() and 0 < dx.shape[-1] < 2**31
+                and dx.numel() == grid[0] * dx.shape[-1]):
+            widths[index] = dx.shape[-1]
+    if len(set(widths.values())) != 1:
+        return None
+
+    width = next(iter(widths.values()))
+    width_args = tuple(i for name, i in positions.items()
+                       if type(flat_args[name][0]) is int and flat_args[name][0] == width)
+    if not width_args:
+        return None
+    return _GradientRows(tuple(widths), width_args, width, grid[1] if len(grid) > 1 else 1)
 
 
 def _normalize_activity(activity: str | None) -> str | None:
@@ -798,16 +849,34 @@ class _AutodiffKernel:
         )
         outputs = spec.no_need_args()
         seeds = {i + 1: name for i, name in outputs.items() if name in seed_names}
+        # The torch binder supplies its direct pairs positionally. Never infer
+        # zero contents from a raw user's Duplicated or a tensor address.
+        zeroed = ()
+        if self._mode == _REVERSE_MODE and self._pass_pipeline is None:
+            zeroed = tuple(name for name, arg in zip(arg_names, args) if isinstance(arg, _ZeroedInput))
         indices = ()
-        if self._auto_replay or outputs:
-            indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, self._opt, seed_names)
+        if self._auto_replay or outputs or zeroed:
+            indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, self._opt,
+                                    seed_names + zeroed)
             for index, name in outputs.items():
                 if index not in indices:
                     raise _RequiredPrimal(f"DuplicatedNoNeed output {name!r} requires disjoint CUDA tensor storage")
+            if zeroed:
+                positions = {}
+                index = 0
+                for name in runtime_arg_names:
+                    positions[name] = index
+                    index += len(flat_args_by_name[name])
+                rows = _gradient_rows(grid, positions, flat_args_by_name, zeroed, indices)
+                if rows:
+                    spec = replace(spec, opt=replace(spec.opt, gradient_rows=rows))
+                # Keep shadow candidates out of immutable primal replay.
+                shadows = {positions[name] + 1 for name in zeroed}
+                indices = tuple(i for i in indices if i not in shadows)
             if self._auto_replay:
                 replay = tuple(i for i in indices if i not in outputs and i not in seeds)
                 if replay:
-                    spec = replace(spec, opt=replace(self._opt, noalias_args=replay))
+                    spec = replace(spec, opt=replace(spec.opt, noalias_args=replay))
 
         with _autodiff_pipeline(spec):
             kernel = self._kernel.run(*compile_args, grid=grid, warmup=True, **compile_kwargs)

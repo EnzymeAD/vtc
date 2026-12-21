@@ -12,7 +12,7 @@ import tomllib
 
 REPOSITORY = "https://github.com/EnzymeAD/Enzyme-JAX.git"
 BRANCH = "vim/triton-ad-wheel"
-REVISION = "5f7e45d40b6cc057dfc20fd309ef724727376044"
+REVISION = "218b782e472e52f15b63651ef1acf4ccb17a58aa"
 ROOT = Path(__file__).resolve().parents[1]
 
 

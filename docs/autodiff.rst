@@ -162,6 +162,18 @@ checks alignment and disjoint storage, including other seeds. Otherwise
 VTC uses a private copy. The caller's cotangent stays intact in either
 case. Ordinary non-atomic output stores must be race-free across the grid.
 
+The PyTorch wrapper still creates zeroed input gradients. For direct
+input/gradient pairs on CUDA, VTC checks for disjoint storage, a dense
+row layout and a matching launch grid. It passes the row width, matching
+scalar argument positions and column tile count to the post-AD
+``enzyme-triton-opt`` pass. The pass can replace an atomic addition with a
+masked store when exactly one program and lane writes each element.
+This covers FP16, BF16 and FP32 and preserves CUDA's FP32 atomic behavior
+for subnormal contributions. Overlapping rows, repeated indices and
+unproven accesses keep the atomic update. The kernel writes gradients
+into their own buffers and preserves the primal inputs. Raw
+``vtc.autodiff`` still accumulates into caller-provided gradients.
+
 To keep seed consumption in the generated kernel while omitting the
 primal output, bind ``DuplicatedNoNeed(outputs[i], doutputs[i])``
 explicitly. The PyTorch wrapper supplies a private seed. Direct

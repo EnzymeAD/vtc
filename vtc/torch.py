@@ -11,6 +11,7 @@ from triton.runtime.autotuner import Heuristics
 
 from ._autodiff import (
     Const, Duplicated, DuplicatedNoNeed, _AutodiffKernel, _InferredOutput, _RequiredPrimal, _REVERSE_MODE,
+    _ZeroedInput,
 )
 
 
@@ -30,6 +31,9 @@ def _bind_unused_outputs(kernel, bind_args, inputs, dinputs, doutputs):
     outputs = tuple(dy.detach() for dy in doutputs)
     pending = {id(y): dy for y, dy in zip(outputs, doutputs)}
     known = {id(x) for x in (*inputs, *dinputs)}
+    # These are the private zeros_like buffers created by derivative().
+    # A raw Duplicated argument can instead carry a prior contribution.
+    fresh = {id(dx): x for x, dx in zip(inputs, dinputs) if dx is not None}
     args = []
     for arg in bind_args(inputs, outputs, dinputs, doutputs):
         if type(arg) in (Duplicated, DuplicatedNoNeed) and id(arg.val) in pending:
@@ -43,6 +47,10 @@ def _bind_unused_outputs(kernel, bind_args, inputs, dinputs, doutputs):
         # Views, repeated outputs and custom buffers require real scratch.
         if any(isinstance(x, torch.Tensor) and id(x) not in known for x in values):
             return None
+        if (type(arg) is Duplicated and fresh.get(id(arg.dval)) is arg.val
+                and isinstance(arg.val, torch.Tensor) and torch.version.cuda is not None
+                and arg.val.dtype in (torch.bfloat16, torch.float16, torch.float32)):
+            arg = _ZeroedInput(arg.val, arg.dval)
         args.append(arg)
     return None if pending else args
 
@@ -56,6 +64,8 @@ def autograd(launcher=None, *, grid: Iterable[int] | Callable[..., Iterable[int]
     A VTC reverse rule can omit scratch and primal stores for write-only
     outputs bound as Duplicated(outputs[i], doutputs[i]). If the compiled
     derivative only reads the seed, VTC can borrow a disjoint cotangent.
+    For dense CUDA rows, the derivative can store directly into fresh
+    input gradients when it proves a unique writer for each element.
     Inputs include scalar parameters and defaults, in signature order. Inactive
     integer and scalar inputs have None shadows. Tensor inputs must be contiguous,
     real, read-only and on the same device. Each output is a fresh contiguous

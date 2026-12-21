@@ -236,3 +236,91 @@ def test_tuple_outputs_and_separate_rules():
     torch.testing.assert_close(dfactor, 4 * x)
     tangents = torch.func.jvp(lambda x: pair(x, factor=factor), (x,), (torch.ones_like(x),))[1]
     torch.testing.assert_close(tangents, (2 * x, factor))
+
+
+def test_gradient_row_facts_require_disjoint_storage_and_matching_grid():
+    positions = {"x": 0, "stride": 2, "n": 3}
+    x, dx = torch.ones(4, 48), torch.zeros(4, 48)
+
+    def infer(grid, stride=48, disjoint=(1,)):
+        flat = {"x": (x, dx), "stride": (stride,), "n": (48,)}
+        return vtc._autodiff._gradient_rows(grid, positions, flat, ("x",), disjoint)
+
+    assert infer((4, 2)) == vtc._autodiff._GradientRows((1,), (2, 3), 48, 2)
+    assert infer((4, 2, 1), stride=16) == vtc._autodiff._GradientRows((1,), (3,), 48, 2)
+    assert infer((4, 2), disjoint=()) is None
+    for grid in ((3, 2), (4, 2, 2), (4, 0), (4, 2**31), (4, 2, 1, 1)):
+        assert infer(grid) is None
+
+
+@triton.jit
+def copy_rows(x, out, stride, width, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = col < width
+    val = tl.load(x + row * stride + col, mask, other=0)
+    tl.store(out + row * width + col, val, mask)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_zeroed_row_gradients(monkeypatch, dtype):
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 is required")
+    vjp = vtc.autodiff(copy_rows)
+    launch = vjp.run
+    kernels = []
+
+    def capture(*args, **kwargs):
+        kernel = launch(*args, **kwargs)
+        kernels.append(kernel)
+        return kernel
+
+    monkeypatch.setattr(vjp, "run", capture)
+
+    def bind(inputs, outputs, dinputs, doutputs):
+        x, stride = inputs
+        return (vtc.Duplicated(x, dinputs[0]), vtc.Duplicated(outputs[0], doutputs[0]),
+                stride, x.shape[1], 32)
+
+    def grid(x, stride):
+        return (x.shape[0], triton.cdiv(x.shape[1], 32))
+
+    @vtc.torch.autograd(grid=grid, vjp=(vjp, bind))
+    def copy(x, stride):
+        out = torch.empty_like(x)
+        copy_rows[grid(x, stride)](x, out, stride, x.shape[1], 32)
+        return out
+
+    # All these scalar values have the same Triton divisibility. A cached
+    # direct store must not be reused when the rows start overlapping.
+    x = torch.randn((4, 48), device="cuda", dtype=dtype, requires_grad=True)
+    original = x.detach().clone()
+    seed = torch.ones_like(x)
+    for stride in (48, 16, 48):
+        y = copy(x, stride)
+        (dx,) = torch.autograd.grad(y, x, seed)
+        expected = torch.zeros_like(x)
+        for i in range(x.shape[0]):
+            expected.flatten()[i * stride:i * stride + 48] += 1
+        torch.testing.assert_close(dx, expected, rtol=0, atol=0)
+        assert ("tt.atomic_rmw" in kernels[-1].asm["ttir"]) == (stride != 48)
+        torch.testing.assert_close(x, original)
+        assert (seed == 1).all()
+    assert kernels[0] is kernels[-1]
+
+    # Same input and launch, but raw VTC has to accumulate a prior gradient.
+    dx = torch.full_like(x, 7)
+    vjp[grid(x, 48)](vtc.Duplicated(x, dx), vtc.DuplicatedNoNeed(y, seed.clone()), 48, 48, 32)
+    assert "tt.atomic_rmw" in kernels[-1].asm["ttir"]
+    assert (dx == 8).all()
+
+    # Compare the raw CUDA atomic against the generated store, including
+    # the sign of zero and the different FP32 subnormal behavior.
+    tiny = torch.finfo(dtype).tiny
+    seed[0, :8] = torch.tensor([0., -0., tiny, -tiny, tiny / 2, -tiny / 2, torch.inf, -torch.inf],
+                               dtype=dtype, device=x.device)
+    dx.zero_()
+    vjp[grid(x, 48)](vtc.Duplicated(x, dx), vtc.DuplicatedNoNeed(y, seed.clone()), 48, 48, 32)
+    (actual,) = torch.autograd.grad(copy(x, 48), x, seed)
+    assert torch.equal(actual.view(torch.int16), dx.view(torch.int16))
