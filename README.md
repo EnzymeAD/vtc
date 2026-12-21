@@ -19,7 +19,7 @@ default in both modes.
 VTC requires the Triton-enabled `enzyme-ad` wheel pinned in
 [`pyproject.toml`](pyproject.toml). To build it, activate your Python
 environment and run these commands from the VTC checkout. Git, Bazel and
-the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/218b782e472e52f15b63651ef1acf4ccb17a58aa/README.md#building-from-source)
+the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/d8cfe983f45d69c18401f8c5bb2e5e1c94fd2c56/README.md#building-from-source)
 must already be installed.
 
 ```sh
@@ -41,7 +41,7 @@ If you have the matching compiler wheel, skip the build and run
 ### Build the compiler from Git
 
 The [installer](scripts/install_enzyme.py) shallow-clones
-[`vim/triton-ad-wheel` at `218b782e4`](https://github.com/EnzymeAD/Enzyme-JAX/commit/218b782e472e52f15b63651ef1acf4ccb17a58aa),
+[`vim/triton-ad-wheel` at `d8cfe983f`](https://github.com/EnzymeAD/Enzyme-JAX/commit/d8cfe983f45d69c18401f8c5bb2e5e1c94fd2c56),
 which pins Enzyme [`9ff085c86`](https://github.com/EnzymeAD/Enzyme/commit/9ff085c86b17bfd1166d6e901c57385f04e2eb21).
 It builds `//:wheel` for the running Python and installs the wheel into
 that same environment. The checkout is cached under `$XDG_CACHE_HOME/vtc`
@@ -83,10 +83,12 @@ input gradients. VTC automatically tries to omit writes and full scratch buffers
 for outputs paired directly with their seeds as above. If the derivative needs
 a primal buffer, VTC retries with ordinary scratch. The wrapper borrows aligned,
 disjoint, contiguous cotangents when the compiled pullback only reads them.
-Otherwise it supplies private copies. For dense CUDA rows the compiler
-can store directly into the wrapper's zeroed gradient buffers when it
-proves each element has one writer. Raw `vtc.autodiff` still adds to
-existing gradients. Keep binders pure and use outputs only
+Otherwise it supplies private copies. On CUDA the compiler can store
+directly into the wrapper's zeroed gradient buffers when it proves each
+element has one writer, including for masked tiles. Raw `vtc.autodiff` still
+adds to existing gradients. For disjoint FP32 gradients with one writer
+it can use an ordinary load, addition and store.
+Keep binders pure and use outputs only
 for metadata and argument binding. In forward mode PyTorch supplies the input tangents and VTC
 returns the output tangents. Integer and scalar inputs have `None` derivative
 slots. Use `vtc.Const` for inactive tensor pointers. The grid can be a tuple

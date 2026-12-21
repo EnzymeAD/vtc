@@ -64,7 +64,7 @@ def autograd(launcher=None, *, grid: Iterable[int] | Callable[..., Iterable[int]
     A VTC reverse rule can omit scratch and primal stores for write-only
     outputs bound as Duplicated(outputs[i], doutputs[i]). If the compiled
     derivative only reads the seed, VTC can borrow a disjoint cotangent.
-    For dense CUDA rows, the derivative can store directly into fresh
+    For CUDA tiles, the derivative can store directly into fresh
     input gradients when it proves a unique writer for each element.
     Inputs include scalar parameters and defaults, in signature order. Inactive
     integer and scalar inputs have None shadows. Tensor inputs must be contiguous,

@@ -324,3 +324,126 @@ def test_zeroed_row_gradients(monkeypatch, dtype):
     vjp[grid(x, 48)](vtc.Duplicated(x, dx), vtc.DuplicatedNoNeed(y, seed.clone()), 48, 48, 32)
     (actual,) = torch.autograd.grad(copy(x, 48), x, seed)
     assert torch.equal(actual.view(torch.int16), dx.view(torch.int16))
+
+
+def test_gradient_grid_facts():
+    ad = vtc._autodiff
+    x = torch.ones((4, 48))
+    dx = torch.zeros_like(x)
+    weights = torch.ones(48)
+
+    def infer(grid, shadow=dx, zeroed=("x",), disjoint=(1,)):
+        args = {"x": (x, shadow), "n": (48,), "w": (weights, torch.zeros_like(weights))}
+        return ad._gradient_options(ad._TritonOpt(), grid, {"x": 0, "n": 2, "w": 3}, args, zeroed, set(disjoint))
+
+    assert infer((4, 2)).gradient_rows == ad._GradientRows((1,), (2,), 48, 2)
+    # The weight does not satisfy the row contract. Give the compiler both
+    # pointers for the general proof instead of optimizing just one buffer.
+    both = infer((4, 2), zeroed=("x", "w"), disjoint={1, 4})
+    assert both.gradient_rows == infer((4, 2)).gradient_rows
+    assert both.gradient_grid == ad._GradientGrid((1, 4), (1, 4), (4, 2, 1))
+    mixed = infer((4, 2), disjoint={1, 4})
+    assert mixed.gradient_grid == ad._GradientGrid((1, 4), (1,), (4, 2, 1))
+    post = mixed.post_ad("rev", ("x", "n", "w"), ("*fp32", "i32", "*fp32"),
+                         ("enzyme_dup", "enzyme_const", "enzyme_dup"))
+    assert post == ("enzyme-triton-opt{function=rev gradient-args=1,4 gradient-grid=4,2,1 "
+                    "zeroed-args=1 fp32-atomic-ftz=true cuda-atomic-add=true "
+                    "width-args=2 row-width=48 column-tiles=2}")
+    raw = infer((3, 2), zeroed=(), disjoint={1, 4})
+    assert raw.gradient_grid == ad._GradientGrid((1, 4), (), (4, 2, 1))
+    assert raw == infer((4, 2, 1), zeroed=(), disjoint={1, 4})
+    assert raw != infer((4, 2, 2), zeroed=(), disjoint={1, 4})
+    assert infer((2**31 - 1,)).gradient_grid.bounds == (2**31 - 1, 1, 1)
+
+    for invalid in ((), (0,), (True,), (4, 1, 1, 1), (2**31,), lambda meta: (4,)):
+        assert infer(invalid) == ad._TritonOpt()
+    assert infer((4,), disjoint=set()) == ad._TritonOpt()
+    assert infer((4,), shadow=dx.half()) == ad._TritonOpt()
+    for dtype in (torch.float16, torch.bfloat16):
+        raw = {"x": (x.to(dtype), dx.to(dtype))}
+        assert ad._gradient_options(ad._TritonOpt(), (4,), {"x": 0}, raw, (), {1}) == ad._TritonOpt()
+    assert infer((4,), shadow=dx[:2]) == ad._TritonOpt()
+    assert infer((4,), shadow=dx.t()) == ad._TritonOpt()
+    assert infer((4,), shadow=dx.flatten()[1:], zeroed=()) == ad._TritonOpt()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="CUDA is required")
+def test_zeroed_tile_and_shared_channel_gradient(monkeypatch):
+    @triton.jit
+    def tile(x, weight, out):
+        channel = tl.arange(0, 4)
+        row = tl.program_id(0) * 3 + channel
+        i = row[:, None] * 32 + tl.arange(0, 32)[None, :]
+        mask = channel < 3
+        v = tl.load(x + i, mask[:, None], 0.)
+        w = tl.load(weight + channel, mask, 0.)
+        tl.store(out + i, v + w[:, None], mask[:, None])
+
+    vjp = vtc.autodiff(tile)
+    launch = vjp.run
+    kernels = []
+
+    def capture(*args, **kwargs):
+        kernel = launch(*args, **kwargs)
+        kernels.append(kernel)
+        return kernel
+
+    monkeypatch.setattr(vjp, "run", capture)
+
+    def bind(inputs, outputs, dinputs, doutputs):
+        return tuple(vtc.Duplicated(x, dx) for x, dx in zip(inputs + outputs, dinputs + doutputs))
+
+    @vtc.torch.autograd(grid=(4,), vjp=(vjp, bind))
+    def apply(x, weight):
+        out = torch.empty_like(x)
+        tile[(4,)](x, weight, out)
+        return out
+
+    x = torch.randn(4, 3, 32, device="cuda", requires_grad=True)
+    weight = torch.randn(3, device="cuda", requires_grad=True)
+    seed = torch.ones_like(x)
+    dx, dw = torch.autograd.grad(apply(x, weight), (x, weight), seed)
+    assert torch.equal(dx, torch.ones_like(x))
+    assert torch.equal(dw, torch.full_like(weight, 128))
+    assert seed.eq(1).all()
+    # The same three weight addresses are shared by every program.
+    atomics = [line for line in kernels[-1].asm["ttir"].splitlines() if "tt.atomic_rmw" in line]
+    assert len(atomics) == 1 and "tensor<4x!tt.ptr<f32>>" in atomics[0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="CUDA is required")
+def test_disjoint_fp32_accumulation_and_launch_guards():
+    @triton.jit
+    def scale(x, out, n, factor):
+        i = tl.program_id(0) * 32 + tl.arange(0, 32)
+        v = tl.load(x + i, i < n, 0.)
+        tl.store(out + tl.program_id(1) * 128 + i, factor * v, i < n)
+
+    vjp = vtc.autodiff(scale, auto_replay=False)
+    old = torch.full((128,), -1., device="cuda")
+    seed = torch.full((256,), 1. - 2**-23, device="cuda")
+    tiny = torch.finfo(torch.float32).tiny
+    # Exercise signed zero, subnormal inputs, cancellation to a subnormal
+    # and a product where fusing the accumulation would change the answer.
+    old[:6] = torch.tensor([-0., 0., tiny / 2, -tiny / 2, -tiny, tiny], device="cuda")
+    seed[:6] = torch.tensor([-0., -0., -tiny / 2, tiny / 2, tiny, -tiny], device="cuda")
+
+    def run(shared_storage=False, copies=1):
+        x = torch.ones(256, device="cuda")
+        dx = x[128:] if shared_storage else torch.empty_like(old)
+        dx.copy_(old)
+        kernel = vjp[(3, copies)](vtc.Duplicated(x[:128], dx), vtc.Duplicated(torch.empty_like(seed), seed.clone()),
+                                  95, 1. + 2**-23)
+        assert torch.equal(dx[95:], old[95:])
+        return kernel, dx
+
+    direct, actual = run()
+    # Two slices of one allocation conservatively retain the atomic.
+    atomic, reference = run(shared_storage=True)
+    assert "tt.atomic_rmw" not in direct.asm["ttir"]
+    assert "tt.atomic_rmw" in atomic.asm["ttir"]
+    assert torch.equal(actual.view(torch.int32), reference.view(torch.int32))
+    # The second program axis now contributes twice to every address.
+    shared, _ = run(copies=2)
+    assert "tt.atomic_rmw" in shared.asm["ttir"]
+    assert run()[0] is direct

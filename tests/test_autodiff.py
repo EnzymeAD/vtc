@@ -523,13 +523,17 @@ def test_reverse_duplicated_no_need_masked_output(fresh_triton_cache):
     args = DuplicatedNoNeed(y, seed), Duplicated(x, dx), 43
     omitted = reverse[(1,)](*args)
     assert omitted.metadata.vtc_unused_outputs == ["y"]
-    assert omitted.asm["ttir"].count("tt.store") == 1
+    # Only the seed clear and the ordinary FP32 gradient update remain.
+    assert omitted.asm["ttir"].count("tt.store") == 2
+    assert "tt.atomic_rmw" not in omitted.asm["ttir"]
     torch.testing.assert_close(y, torch.full_like(y, -1))
     torch.testing.assert_close(dx, torch.where(x < 43, 2 * x, 0.0))
     torch.testing.assert_close(seed, (x >= 43).float())
     seed.fill_(1)
     normal = reverse[(1,)](Duplicated(y, seed), *args[1:])
     assert normal is not omitted
+    assert normal.asm["ttir"].count("tt.store") == 3
+    torch.testing.assert_close(dx, torch.where(x < 43, 4 * x, 0.0))
     torch.testing.assert_close(y, torch.where(x < 43, x * x, -1.0))
     for alias in (x, dx, seed):
         with pytest.raises(RuntimeError, match="disjoint"):
@@ -626,7 +630,10 @@ def test_reverse_auto_replay_specializes_on_aliases(static, fresh_triton_cache):
     assert run(diff) is replay
     assert replay.metadata.global_scratch_size == 0
     assert taped.metadata.global_scratch_size == 4 * 64 * 4
-    assert run(autodiff(sum_squares, auto_replay=False)) is taped
+    # Disabling replay still permits disjoint gradient specializations.
+    disabled = autodiff(sum_squares, auto_replay=False)
+    assert run(disabled).metadata.global_scratch_size == taped.metadata.global_scratch_size
+    assert run(disabled, inplace=True) is taped
     explicit = run(autodiff(sum_squares, auto_replay=False, readonly_args="x"))
     assert explicit.metadata.global_scratch_size == 0
 

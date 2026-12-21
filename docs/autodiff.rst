@@ -162,17 +162,23 @@ checks alignment and disjoint storage, including other seeds. Otherwise
 VTC uses a private copy. The caller's cotangent stays intact in either
 case. Ordinary non-atomic output stores must be race-free across the grid.
 
-The PyTorch wrapper still creates zeroed input gradients. For direct
-input/gradient pairs on CUDA, VTC checks for disjoint storage, a dense
-row layout and a matching launch grid. It passes the row width, matching
-scalar argument positions and column tile count to the post-AD
-``enzyme-triton-opt`` pass. The pass can replace an atomic addition with a
-masked store when exactly one program and lane writes each element.
-This covers FP16, BF16 and FP32 and preserves CUDA's FP32 atomic behavior
-for subnormal contributions. Overlapping rows, repeated indices and
-unproven accesses keep the atomic update. The kernel writes gradients
-into their own buffers and preserves the primal inputs. Raw
-``vtc.autodiff`` still accumulates into caller-provided gradients.
+On CUDA, VTC checks PyTorch gradient buffers for disjoint storage before
+specializing the post-AD ``enzyme-triton-opt`` pass. For a tuple grid, VTC
+supplies upper bounds on all three program axes. For dense rows with a
+runtime stride it can instead supply the exact row width and column tile
+count. The compiler uses this information to prove that distinct programs
+and active lanes write distinct elements, even for masked, multidimensional
+tiles. Shared or unproven accesses retain their atomic updates.
+
+For the wrapper's fresh, zeroed FP16, BF16 and FP32 gradients, one writer
+can store the contribution directly. Raw ``vtc.autodiff`` preserves existing
+gradients. For a disjoint FP32 buffer with one writer, the compiler can
+replace the atomic with an ordinary load, addition and store. The addition
+retains CUDA's global FP32 atomic rounding and subnormal behavior.
+Both paths preserve the primal inputs. The single-writer proof covers
+one launch. Synchronize other streams before accessing these gradient
+buffers. If concurrent launches rely on atomic accumulation, use an
+explicit pass pipeline without gradient specialization.
 
 To keep seed consumption in the generated kernel while omitting the
 primal output, bind ``DuplicatedNoNeed(outputs[i], doutputs[i])``
@@ -220,8 +226,9 @@ automatic replay for that launch.
 VTC specializes on the eligible argument positions. Replacing a tensor with
 another allocation can reuse the same compiled kernel. Introducing an alias
 can select a different specialization. Launch through the VTC wrapper to
-repeat these checks. A compiled Triton kernel returned by ``warmup`` requires
-the same disjointness guarantees if launched directly.
+repeat these checks. If you launch a compiled Triton kernel returned by
+``warmup`` directly, preserve the grid, argument specialization and storage
+guarantees used at warmup.
 
 Use ``autodiff(kernel, auto_replay=False)`` to disable automatic replay,
 including for kernels with external writes that VTC cannot observe.
@@ -294,9 +301,11 @@ derivative and a launch-wide disjointness guarantee for argument 0,
      transform.apply_patterns.enzyme_triton.replay_immutable_load <function = "rev", noalias_args = [0]>
    } : !transform.any_op
 
-The other descriptors are ``detach_softmax_shift`` and ``narrow_dot_inputs``
-under the same prefix. A custom schedule must supply its own argument
-guarantees.
+The same prefix also provides ``detach_softmax_shift``, ``narrow_dot_inputs``,
+``store_zeroed_gradient`` for dense rows and ``remove_atomics`` for general
+tiles. A custom schedule must supply its own argument guarantees, including
+the three grid bounds and the disjoint gradient pointers for ``remove_atomics``.
+Only list gradients known to start at positive zero in ``zeroed_args``.
 
 Per-kernel optimization options
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

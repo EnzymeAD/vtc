@@ -82,16 +82,25 @@ class _GradientRows:
 
 
 @dataclass(frozen=True)
+class _GradientGrid:
+    args: tuple[int, ...]
+    zeroed_args: tuple[int, ...]
+    bounds: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class _TritonOpt:
     detach_softmax_shift: bool = False
     readonly_args: tuple[str, ...] = ()
     allow_fp16_dot: bool = False
     noalias_args: tuple[int, ...] = ()
     gradient_rows: _GradientRows | None = None
+    gradient_grid: _GradientGrid | None = None
 
     @property
     def has_post_ad_options(self) -> bool:
-        return bool(self.readonly_args or self.allow_fp16_dot or self.noalias_args or self.gradient_rows)
+        return bool(self.readonly_args or self.allow_fp16_dot or self.noalias_args
+                    or self.gradient_rows or self.gradient_grid)
 
     def post_ad(self, diff_name: str, runtime_names: Sequence[str], signature: Sequence[str],
                 activities: Sequence[str]) -> str:
@@ -118,14 +127,23 @@ class _TritonOpt:
             options.append(f"readonly-args={','.join(pointers[name] for name in self.readonly_args)}")
         if self.noalias_args:
             options.append(f"noalias-args={','.join(map(str, self.noalias_args))}")
-        if rows := self.gradient_rows:
-            options.append(f"zeroed-args={','.join(map(str, rows.zeroed_args))}")
+        rows, grid = self.gradient_rows, self.gradient_grid
+        if grid:
+            options.append(f"gradient-args={','.join(map(str, grid.args))}")
+            options.append(f"gradient-grid={','.join(map(str, grid.bounds))}")
+        if rows or grid:
+            fresh = grid.zeroed_args if grid else rows.zeroed_args
+            if fresh:
+                options.append(f"zeroed-args={','.join(map(str, fresh))}")
+            # CUDA global FP32 atomic adds flush subnormals in precise math mode.
+            options.append("fp32-atomic-ftz=true")
+        if grid:
+            options.append("cuda-atomic-add=true")
+        if rows:
             widths = [str(i) for i in rows.width_args if i in i32_args]
             if widths:
                 options.append(f"width-args={','.join(widths)}")
-            # Only the CUDA torch binder supplies this contract. Global
-            # FP32 atomic adds flush subnormals even in precise math mode.
-            options.extend((f"row-width={rows.width}", f"column-tiles={rows.tiles}", "fp32-atomic-ftz=true"))
+            options.extend((f"row-width={rows.width}", f"column-tiles={rows.tiles}"))
         if self.allow_fp16_dot:
             options.append("allow-fp16-dot=true")
         return f"{_OPT}{{{' '.join(options)}}}"
@@ -666,6 +684,53 @@ def _gradient_rows(grid, positions: dict[str, int], flat_args: dict[str, tuple[A
     return _GradientRows(tuple(widths), width_args, width, grid[1] if len(grid) > 1 else 1)
 
 
+def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_args: dict[str, tuple[Any, ...]],
+                      zeroed: tuple[str, ...], shadows: set[int]) -> _TritonOpt:
+    """Specialize only on verified disjoint gradient pointers and launch facts."""
+    import torch
+
+    if (type(grid) is not tuple or not 1 <= len(grid) <= 3
+            or any(type(g) is not int or not 0 < g < 2**31 for g in grid)):
+        return opt
+
+    candidates, fresh = [], []
+    for name, index in positions.items():
+        shadow = index + 1
+        if shadow not in shadows:
+            continue
+        x, dx = flat_args[name]
+        # The shadow inherits the primal's TTIR type and alignment attributes.
+        if dx.dtype != x.dtype or dx.data_ptr() % 16:
+            continue
+        if name in zeroed:
+            # The TTIR can address storage outside the tensor view.
+            if (not dx.is_contiguous() or dx.storage_offset() != 0
+                    or dx.numel() * dx.element_size() != dx.untyped_storage().nbytes()):
+                continue
+            fresh.append(shadow)
+        elif dx.dtype != torch.float32:
+            # Only FP32 has a target-specific non-atomic accumulation path.
+            continue
+        candidates.append(shadow)
+
+    if not candidates:
+        return opt
+    args = tuple(candidates)
+    # Preserve the runtime row proof even when another gradient uses a
+    # different layout. Reuse the row-only specialization when sufficient.
+    rows = _gradient_rows(grid, positions, flat_args, zeroed, tuple(fresh))
+    if rows and rows.zeroed_args == args:
+        return replace(opt, gradient_rows=rows)
+
+    # Prove uniqueness on a superset of the grid. Reuse the specialization
+    # for nearby launch sizes without ever underestimating an axis.
+    bounds = tuple(min(1 << (g - 1).bit_length(), 2**31 - 1) for g in grid)
+    bounds += (1,) * (3 - len(bounds))
+    if rows:
+        bounds = (bounds[0], rows.tiles, 1)
+    return replace(opt, gradient_rows=rows, gradient_grid=_GradientGrid(args, tuple(fresh), bounds))
+
+
 def _normalize_activity(activity: str | None) -> str | None:
     if activity is None:
         return None
@@ -849,29 +914,29 @@ class _AutodiffKernel:
         )
         outputs = spec.no_need_args()
         seeds = {i + 1: name for i, name in outputs.items() if name in seed_names}
-        # The torch binder supplies its direct pairs positionally. Never infer
-        # zero contents from a raw user's Duplicated or a tensor address.
-        zeroed = ()
-        if self._mode == _REVERSE_MODE and self._pass_pipeline is None:
-            zeroed = tuple(name for name, arg in zip(arg_names, args) if isinstance(arg, _ZeroedInput))
+        gradients = ()
+        if self._mode == _REVERSE_MODE and self._pass_pipeline is None and type(grid) is tuple:
+            gradients = tuple(name for name, activity in zip(arg_names, activities) if activity == "enzyme_dup")
         indices = ()
-        if self._auto_replay or outputs or zeroed:
+        if self._auto_replay or outputs or gradients:
             indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, self._opt,
-                                    seed_names + zeroed)
+                                    seed_names + gradients)
             for index, name in outputs.items():
                 if index not in indices:
                     raise _RequiredPrimal(f"DuplicatedNoNeed output {name!r} requires disjoint CUDA tensor storage")
-            if zeroed:
+            if gradients:
                 positions = {}
                 index = 0
                 for name in runtime_arg_names:
                     positions[name] = index
                     index += len(flat_args_by_name[name])
-                rows = _gradient_rows(grid, positions, flat_args_by_name, zeroed, indices)
-                if rows:
-                    spec = replace(spec, opt=replace(spec.opt, gradient_rows=rows))
+                shadows = {positions[name] + 1 for name in gradients}.intersection(indices)
+                if shadows and driver.active.get_current_target().backend == "cuda":
+                    # Only the torch binder's direct pairs are known to start at zero.
+                    zeroed = tuple(name for name, arg in zip(arg_names, args) if isinstance(arg, _ZeroedInput))
+                    opt = _gradient_options(spec.opt, grid, positions, flat_args_by_name, zeroed, shadows)
+                    spec = replace(spec, opt=opt)
                 # Keep shadow candidates out of immutable primal replay.
-                shadows = {positions[name] + 1 for name in zeroed}
                 indices = tuple(i for i in indices if i not in shadows)
             if self._auto_replay:
                 replay = tuple(i for i in indices if i not in outputs and i not in seeds)
@@ -976,6 +1041,9 @@ def autodiff(
     Set output gradients to the required seeds before each launch.
     The kernel adds input gradients. Ordinary stores clear the corresponding
     output seeds. Floating-point atomic additions preserve those seeds.
+    On CUDA, synchronize concurrent accesses to gradient buffers across
+    launches. The default pipeline can replace single-writer FP32 atomic
+    additions with ordinary updates even when input replay is disabled.
     Use ``Const(value)`` for scalar arguments and inactive pointers in reverse mode.
     Set ``strong_zero=True`` to ask Enzyme to preserve zero derivative contributions
     through undefined arithmetic. This is off by default in both modes.
