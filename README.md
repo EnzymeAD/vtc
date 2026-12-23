@@ -5,6 +5,9 @@ vtc differentiates Triton kernels at the MLIR level with Enzyme. It exposes
 reverse mode. Both take the same launch grid as the original Triton kernel.
 Both [default pipelines](docs/autodiff.rst#choosing-the-ad-pass-pipeline) run
 `enzyme-triton-opt` before and after differentiation.
+When a short loop accumulates a matrix only to sum its rows, the optimizer
+can carry an FP32 vector instead. This changes the order of addition when
+the loop permits reassociation.
 Reverse AD automatically reloads eligible immutable inputs on disjoint
 CUDA PyTorch storage. Shared inputs keep their saved values by default.
 For shared FP32 gradients such as LayerNorm and RMSNorm weights, reverse AD
@@ -35,7 +38,7 @@ default in both modes.
 VTC requires the Triton-enabled `enzyme-ad` wheel pinned in
 [`pyproject.toml`](pyproject.toml). To build it, activate your Python
 environment and run these commands from the VTC checkout. Git, Bazel and
-the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/bc273018404d4c79ce13af97c5477a73da9c1dd7/README.md#building-from-source)
+the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/870d013aadc6762d23c8ca20e138d01430192e02/README.md#building-from-source)
 must already be installed.
 
 ```sh
@@ -57,7 +60,7 @@ If you have the matching compiler wheel, skip the build and run
 ### Build the compiler from Git
 
 The [installer](scripts/install_enzyme.py) shallow-clones
-[`vim/triton-ad-wheel` at `bc2730184`](https://github.com/EnzymeAD/Enzyme-JAX/commit/bc273018404d4c79ce13af97c5477a73da9c1dd7),
+[`vim/triton-ad-wheel` at `870d013aa`](https://github.com/EnzymeAD/Enzyme-JAX/commit/870d013aadc6762d23c8ca20e138d01430192e02),
 which pins Enzyme [`241a827bb`](https://github.com/EnzymeAD/Enzyme/commit/241a827bbdf7db965c9eaf5d6adb2ebfb10f8806).
 It builds `//:wheel` for the running Python and installs the wheel into
 that same environment. The checkout is cached under `$XDG_CACHE_HOME/vtc`

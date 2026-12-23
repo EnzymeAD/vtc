@@ -339,8 +339,17 @@ The default forward pipeline is
 The optimizer folds sums along the unit axis created by ``tt.expand_dims``,
 including the second reduction in a broadcast pullback. VTC passes any
 disjoint argument positions to the post-AD ``enzyme-triton-opt`` invocation
-as ``noalias-args``. Each phase applies all selected patterns together in
-one greedy rewrite per kernel.
+as ``noalias-args``.
+
+Both pipelines also run ``ReduceLoopRows`` by default. If a loop accumulates
+an FP32 matrix only to compute ``tl.sum(acc, axis=1)`` at the end, each
+iteration can add ``tl.sum(tile, axis=1)`` to an FP32 vector. This keeps
+fewer values live across iterations at the cost of more row reductions.
+The matrix must start at zero and every update must allow reassociation.
+The optimizer follows a carry across successive loops and requires 2 to
+16 statically known iterations in total. This can change rounding even
+with ``fast_math=False``. The rewrite also runs on FP32 accumulators exposed
+by ``TensorCoreReduce``.
 
 With a known launch grid and disjoint CUDA gradient buffers, VTC also
 enables ``RemoveTritonAtomics`` by default after reverse AD. It replaces
@@ -387,13 +396,16 @@ feed the update directly in FP32. For an FP16 or BF16 destination,
 the final conversion stays in place. In a recurrent scan, two products
 such as ``state @ V.T`` and ``scale * (K.T @ state)`` can use a rounded
 copy of the same state for both dots. The loop still carries the state
-in FP32. External buffer types stay the same.
+in FP32. The scaled product can also be added to a seed. A second
+pair can share the resulting adjoint between a gradient update and
+the next state. External buffer types stay the same.
 
 This changes rounding. A genuinely FP32 operand rounded to FP16 can
 underflow or overflow. A matching forward loop inside the combined kernel
 can also change its result. Check the primal and cotangent ranges.
-Use a custom pipeline without ``tensor-core-reduce`` if you require the
-original rounding.
+Omit ``tensor-core-reduce`` from a custom pipeline to avoid dot narrowing.
+To also preserve the original row accumulation order, omit
+``enzyme-triton-opt`` from that pipeline.
 
 .. code-block:: python
 

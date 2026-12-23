@@ -1098,6 +1098,8 @@ def autodiff(
     through undefined arithmetic. This is off by default in both modes.
     By default Triton optimizes the primal and the public derivative TTIR.
     Within Enzyme-JAX, enzyme-triton-opt runs before and after differentiation.
+    It can move FP32 row sums into short loops that allow reassociation.
+    This can change rounding independently of ``fast_math``.
     Use ``fast_math=True`` to detach a finite row's softmax shift.
     Reverse mode automatically reloads eligible read-only tiles from disjoint
     CUDA PyTorch tensors.
