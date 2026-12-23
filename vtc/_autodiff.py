@@ -101,6 +101,7 @@ class _TritonOpt:
     fast_math: bool = False
     readonly_args: tuple[str, ...] = ()
     zeroed_grad_args: tuple[str, ...] = ()
+    overwrite_grad_args: tuple[str, ...] = ()
     noalias_args: tuple[int, ...] = ()
     gradient_rows: _GradientRows | None = None
     gradient_grid: _GradientGrid | None = None
@@ -461,12 +462,19 @@ class _PipelineStagesHook(Protocol):
 def _record_output_uses(mod, spec: _DiffSpec, metadata) -> None:
     """Cache proofs for the final derivative, including on disk cache hits."""
     outputs = spec.no_need_args()
-    if not outputs:
+    if not outputs and not spec.opt.overwrite_grad_args:
         return
     fn = mod.get_function(mod.get_entry_func_name())
     num_shadows = sum(activity != "enzyme_const" for activity in spec.arg_activities)
     if fn.get_num_args() != len(spec.runtime_arg_names) + num_shadows:
-        raise _RequiredPrimal("Unexpected DuplicatedNoNeed derivative signature")
+        raise _RequiredPrimal("Unexpected reverse derivative signature")
+    if spec.opt.overwrite_grad_args:
+        grid = spec.opt.gradient_grid
+        metadata["vtc_written_elements"] = [
+            (i, fn.get_arg_int_attr(i, "enzyme.written_elements")) for i in (grid.zeroed_args if grid else ())
+        ]
+    if not outputs:
+        return
     unused = {fn.args(index).id(): name for index, name in outputs.items()}
     candidates = {spec.runtime_arg_names[i] for i in spec.dead_shadow_args}
     readonly = {fn.args(i + 1).id(): name for i, name in outputs.items() if name in candidates}
@@ -724,12 +732,11 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
     # Preserve the runtime row proof even when another gradient uses a
     # different layout. Reuse the row-only specialization when sufficient.
     rows = _gradient_rows(grid, positions, flat_args, zeroed, tuple(fresh))
-    if rows and rows.zeroed_args == args:
+    if rows and rows.zeroed_args == args and not opt.overwrite_grad_args:
         return replace(opt, gradient_rows=rows)
 
-    # Prove uniqueness on a superset of the grid. Reuse the specialization
-    # for nearby launch sizes without ever underestimating an axis.
-    bounds = tuple(min(1 << (g - 1).bit_length(), 2**31 - 1) for g in grid)
+    # An upper bound suffices for uniqueness. Coverage requires the exact grid.
+    bounds = grid if opt.overwrite_grad_args else tuple(min(1 << (g - 1).bit_length(), 2**31 - 1) for g in grid)
     bounds += (1,) * (3 - len(bounds))
     if rows:
         bounds = (bounds[0], rows.tiles, 1)
@@ -784,9 +791,11 @@ class _AutodiffKernel:
                 raise ValueError(f"pass_pipeline must contain exactly one {_WRAP}")
             if opt != _TritonOpt():
                 raise ValueError("pass_pipeline replaces the default pipeline and cannot take EnzymeTritonOpt options")
-        if mode != _REVERSE_MODE and (opt.readonly_args or opt.zeroed_grad_args):
-            raise ValueError("readonly_args and zeroed_grad_args require reverse mode")
-        for name in (*opt.readonly_args, *opt.zeroed_grad_args):
+        if mode != _REVERSE_MODE and (opt.readonly_args or opt.zeroed_grad_args or opt.overwrite_grad_args):
+            raise ValueError("readonly_args, zeroed_grad_args and overwrite_grad_args require reverse mode")
+        if set(opt.zeroed_grad_args).intersection(opt.overwrite_grad_args):
+            raise ValueError("zeroed_grad_args and overwrite_grad_args must be disjoint")
+        for name in (*opt.readonly_args, *opt.zeroed_grad_args, *opt.overwrite_grad_args):
             if name not in kernel.arg_names:
                 raise ValueError(f"Unknown Triton kernel argument {name!r} for EnzymeTritonOpt")
         self._opt = opt
@@ -841,6 +850,8 @@ class _AutodiffKernel:
             compile_arg, flat_args, activity = _flatten_arg(arg, configured)
             if name in self._opt.zeroed_grad_args and activity != "enzyme_dup":
                 raise TypeError(f"zeroed_grad_args requires a Duplicated input, got {name!r}")
+            if name in self._opt.overwrite_grad_args and activity != "enzyme_dup":
+                raise TypeError(f"overwrite_grad_args requires a Duplicated input, got {name!r}")
             if activity == "enzyme_dupnoneed":
                 if self._mode != _REVERSE_MODE:
                     raise TypeError("DuplicatedNoNeed requires reverse mode")
@@ -926,10 +937,11 @@ class _AutodiffKernel:
         seeds = {i + 1: name for i, name in outputs.items() if name in seed_names}
         gradients = ()
         default_reverse = self._mode == _REVERSE_MODE and self._pass_pipeline is None
-        if self._opt.zeroed_grad_args and callable(grid):
+        overwrite = {}
+        if (self._opt.zeroed_grad_args or self._opt.overwrite_grad_args) and callable(grid):
             # Use the same launch bounds for the single-writer proof and execution.
             grid = grid(bound_args)
-        if default_reverse and type(grid) is tuple:
+        if default_reverse and (type(grid) is tuple or self._opt.overwrite_grad_args):
             gradients = tuple(name for name, activity in zip(arg_names, activities) if activity == "enzyme_dup")
         indices = ()
         if default_reverse or outputs:
@@ -949,9 +961,14 @@ class _AutodiffKernel:
                     positions[name] = index
                     index += len(flat_args_by_name[name])
                 shadows = {positions[name] + 1 for name in gradients}.intersection(indices)
+                for name in self._opt.overwrite_grad_args:
+                    shadow = positions[name] + 1
+                    if shadow not in shadows:
+                        raise ValueError(f"overwrite_grad_args requires disjoint CUDA tensor storage for {name!r}")
+                    overwrite[shadow] = flat_args_by_name[name][1]
                 target = driver.active.get_current_target() if shadows else None
                 if target is not None and target.backend == "cuda":
-                    zeroed = self._opt.zeroed_grad_args + tuple(
+                    zeroed = self._opt.zeroed_grad_args + self._opt.overwrite_grad_args + tuple(
                         name for name, arg in zip(arg_names, args) if isinstance(arg, _ZeroedInput))
                     opt = _gradient_options(spec.opt, grid, positions, flat_args_by_name, zeroed, shadows,
                                             capability=int(target.arch))
@@ -975,6 +992,14 @@ class _AutodiffKernel:
 
         if warmup:
             return kernel
+
+        if overwrite:
+            # A single writer may still leave a masked tail or gaps. Use
+            # empty storage only for an exact, write-only cover of this buffer.
+            written = dict(kernel.metadata.vtc_written_elements)
+            for index, grad in overwrite.items():
+                if written.get(index) != grad.numel():
+                    grad.zero_()
 
         for index, name in seeds.items():
             # The shadow inherits the aligned placeholder's specialization.
@@ -1024,6 +1049,7 @@ class _ForwardOptions(TypedDict, total=False):
 class _DiffOptions(_ForwardOptions, total=False):
     readonly_args: Sequence[str]
     zeroed_grad_args: Sequence[str]
+    overwrite_grad_args: Sequence[str]
 
 
 _KernelDecorator = Callable[[JITFunction[Any]], _AutodiffKernel]
@@ -1049,6 +1075,7 @@ def autodiff(
     fast_math: bool = False,
     readonly_args: Sequence[str] = (),
     zeroed_grad_args: Sequence[str] = (),
+    overwrite_grad_args: Sequence[str] = (),
 ) -> _AutodiffKernel | _KernelDecorator:
     """Differentiate a kernel. The default mode is ``ReverseModeCombined``.
 
@@ -1078,6 +1105,9 @@ def autodiff(
     ``zeroed_grad_args`` promises that the named Duplicated inputs' gradient
     buffers start at positive zero on every launch. A proven single writer
     can then store directly. The caller still initializes the buffers.
+    ``overwrite_grad_args`` requests fresh gradients in disjoint CUDA PyTorch
+    buffers. You can pass empty storage. VTC clears each buffer unless the
+    compiler proves the kernel overwrites all its elements without reading it.
     Matched FP16/BF16 dot reductions use low-precision operands and an
     FP32 accumulator. Rounding an FP32 operand can underflow or overflow.
     Check gradients for the kernel's input and cotangent ranges.
@@ -1094,7 +1124,8 @@ def autodiff(
     def names(args: Sequence[str]) -> tuple[str, ...]:
         return (args,) if isinstance(args, str) else tuple(dict.fromkeys(args))
 
-    opt = _TritonOpt(fast_math=fast_math, readonly_args=names(readonly_args), zeroed_grad_args=names(zeroed_grad_args))
+    opt = _TritonOpt(fast_math=fast_math, readonly_args=names(readonly_args),
+                     zeroed_grad_args=names(zeroed_grad_args), overwrite_grad_args=names(overwrite_grad_args))
 
     def decorator(fn: JITFunction[Any]) -> _AutodiffKernel:
         return _AutodiffKernel(

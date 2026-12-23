@@ -77,7 +77,7 @@ JIT kernel through its ``primal`` property.
 
 Use ``Duplicated(primal, gradient)`` for each active pointer argument.
 The derivative kernel adds input gradients to the supplied buffers.
-Initialize these buffers to zero unless you want to add to existing gradients.
+For fresh gradients, initialize the buffers to zero or use ``overwrite_grad_args``.
 Set each output gradient buffer to the required seed before each launch.
 An ordinary store consumes and clears the seed at the written address.
 Masked stores leave the other seed values unchanged.
@@ -123,6 +123,17 @@ Here ``zeroed_grad_args`` names the two inputs whose gradient buffers the
 caller has already zeroed. Omit an input from this tuple when accumulating
 into a prefilled buffer. A gradient that starts at zero on the first launch
 may already contain contributions on the second.
+
+If you want fresh gradients on every launch, you can let VTC handle
+initialization. Use separate CUDA PyTorch buffers for each input gradient.
+
+.. code-block:: python
+
+   dx, dy = torch.empty_like(x), torch.empty_like(y)
+   doutput.fill_(1)
+   reverse = autodiff(add_kernel, overwrite_grad_args=("x_ptr", "y_ptr"))
+   reverse[grid](Duplicated(x, dx), Duplicated(y, dy),
+                 Duplicated(output, doutput), Const(output.numel()), BLOCK_SIZE=1024)
 
 When you need only gradients, use ``DuplicatedNoNeed(output, seed)`` for a
 write-only output. This reverse-mode activity still supplies a pointer pair.
@@ -177,9 +188,10 @@ case. Ordinary non-atomic output stores must be race-free across the grid.
 
 On CUDA, VTC checks PyTorch gradient buffers for disjoint storage before
 specializing the post-AD ``enzyme-triton-opt`` pass. For a tuple grid, VTC
-supplies upper bounds on all three program axes. With ``zeroed_grad_args``,
-VTC also resolves callable grids before specialization. For dense rows with a
-runtime stride it can instead supply the exact row width and column tile
+supplies upper bounds on all three program axes. With ``zeroed_grad_args``
+or ``overwrite_grad_args``, VTC resolves callable grids before specialization.
+The latter specializes on the exact grid to check which elements are written.
+For dense rows with a runtime stride it can supply the exact row width and column tile
 count. VTC also specializes on exact runtime i32 arguments matching
 multidimensional gradient shapes. These facts let the compiler reason
 about batch and sequence offsets. For a direct store, all updates to a
@@ -362,6 +374,7 @@ original rounding.
    reverse = autodiff(attention_stream)
    reverse = autodiff(attention_stream, readonly_args=("K", "V"))
    fresh = autodiff(attention_stream, zeroed_grad_args=("Q", "K", "V"))
+   overwrite = autodiff(attention_stream, overwrite_grad_args=("Q", "K", "V"))
    softmax_vjp = autodiff(softmax, fast_math=True)
 
 * ``readonly_args`` is an explicit promise of launch-wide immutability
@@ -380,6 +393,14 @@ original rounding.
   because shared updates can still use atomics and masks can leave elements
   unwritten. This option neither allocates nor clears memory. It is independent
   of ``readonly_args``, which describes the primal.
+* ``overwrite_grad_args`` requests a fresh gradient for each named
+  ``Duplicated`` input on every launch, including autotuning trials.
+  Pass disjoint CUDA PyTorch buffers. VTC skips initialization when
+  the derivative writes the entire buffer without reading it. For
+  example, a single writer may update only the first 59 elements of a
+  64-element gradient. VTC then clears the buffer before the launch
+  so the remaining five elements are zero. A shared atomic update also
+  requires a clear. Do not list the same input in both gradient options.
 * ``fast_math`` defaults to ``False``. Enabling it detaches the common
   maximum of a matched normalized row of exponentials before AD. Use
   this for finite logits. It can change derivative rounding. This is the
