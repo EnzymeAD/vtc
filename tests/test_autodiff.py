@@ -527,6 +527,53 @@ def test_reverse_duplicated_no_need_masked_output(fresh_triton_cache):
             reverse[(1,)](DuplicatedNoNeed(alias.view_as(y), seed), *args[1:])
 
 
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+def test_reverse_borrowed_seed(fresh_triton_cache):
+    @triton.jit
+    def square(x, y):
+        offsets = tl.arange(0, 64)
+        value = tl.load(x + offsets)
+        tl.store(y + offsets, value * value)
+
+    x = torch.arange(64, device="cuda", dtype=torch.float32)
+    reverse = autodiff(square)
+    for seed in (torch.ones_like(x), x, torch.ones(65, device="cuda")[1:], torch.ones_like(x)[0].expand_as(x)):
+        dx = torch.zeros_like(x)
+        saved = seed.clone()
+        compiled = reverse[(1,)](Duplicated(x, dx), DuplicatedNoNeed.from_seed(seed))
+        assert compiled.metadata.vtc_unused_outputs == ["y"]
+        assert compiled.metadata.vtc_readonly_seeds == ["y"]
+        torch.testing.assert_close(seed, saved)
+        torch.testing.assert_close(dx, 2 * x * saved)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+def test_reverse_triangular_reduction(fresh_triton_cache):
+    @triton.jit
+    def prefix(x, y):
+        p = tl.program_id(0)
+        lane = tl.arange(0, 16)
+        acc = tl.full((16,), 0., tl.float32)
+        for j in range(0, p + 1):
+            acc += tl.load(x + j * 16 + lane)
+        tl.store(y + p * 16 + lane, acc)
+
+    x = torch.rand(128, device="cuda", dtype=torch.float16)
+    dy = torch.arange(128, device="cuda", dtype=torch.float32)
+    expected = 1 + dy.view(8, 16).flip(0).cumsum(0).flip(0)
+    reverse = autodiff(prefix)
+    for borrow in (True, False):
+        dx = torch.ones_like(x)
+        seed = dy.clone()
+        output = DuplicatedNoNeed.from_seed(seed) if borrow else Duplicated(torch.empty_like(seed), seed)
+        compiled = reverse[(8,)](Duplicated(x, dx), output)
+        # A consumed seed cannot be read again by another program.
+        assert ("tt.atomic_rmw" in compiled.asm["ttir"]) == (not borrow)
+        assert ("tt.get_num_programs" in compiled.asm["ttir"]) == borrow
+        torch.testing.assert_close(dx, expected.flatten().half())
+        torch.testing.assert_close(seed, dy if borrow else torch.zeros_like(seed))
+
+
 @pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
 def test_reverse_duplicated_no_need_detects_readback(fresh_triton_cache):
     from triton.backends.compiler import GPUTarget
