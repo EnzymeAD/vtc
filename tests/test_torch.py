@@ -419,7 +419,7 @@ def test_disjoint_fp32_accumulation_and_launch_guards():
         v = tl.load(x + i, i < n, 0.)
         tl.store(out + tl.program_id(1) * 128 + i, factor * v, i < n)
 
-    vjp = vtc.autodiff(scale, auto_replay=False)
+    vjp = vtc.autodiff(scale)
     old = torch.full((128,), -1., device="cuda")
     seed = torch.full((256,), 1. - 2**-23, device="cuda")
     tiny = torch.finfo(torch.float32).tiny

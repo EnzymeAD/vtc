@@ -178,21 +178,6 @@ def test_forward_optimization_options():
         autodiff(kernel, allow_fp16_dot="false")
 
 
-def test_auto_replay_controls():
-    @triton.jit
-    def kernel(x):
-        pass
-
-    assert autodiff(kernel)._auto_replay
-    assert not fwddiff(kernel)._auto_replay
-    assert not autodiff(kernel, pass_pipeline="enzyme-wrap{...}")._auto_replay
-    explicit = autodiff(kernel, auto_replay=False, readonly_args="x")
-    assert not explicit._auto_replay
-    assert explicit._opt.readonly_args == ("x",)
-    with pytest.raises(TypeError, match="auto_replay"):
-        autodiff(kernel, auto_replay="false")
-
-
 def test_concurrent_pipelines_isolate_alias_specializations(monkeypatch):
     monkeypatch.setattr(triton.knobs.runtime, "add_stages_inspection_hook", None)
     taped = _DiffSpec("ReverseModeCombined", ("x",), ("enzyme_dup",), ("x",), "test", None, False)
@@ -402,7 +387,7 @@ def test_reverse_autodiff_launch_arguments(monkeypatch, annotation):
             diff[grid](*args, BLOCK=128)
         monkeypatch.setattr(ad, "_noalias_args", lambda *args: (0,))
         with pytest.raises(RuntimeError, match="disjoint"):
-            autodiff(kernel, auto_replay=False)[grid](*args, BLOCK=128)
+            diff[grid](*args, BLOCK=128)
         assert len(launches) == 2
 
 
@@ -631,11 +616,9 @@ def test_reverse_auto_replay_specializes_on_aliases(static, fresh_triton_cache):
     assert run(diff) is replay
     assert replay.metadata.global_scratch_size == 0
     assert taped.metadata.global_scratch_size == 4 * 64 * 4
-    # Disabling replay still permits disjoint gradient specializations.
-    disabled = autodiff(sum_squares, auto_replay=False)
-    assert run(disabled).metadata.global_scratch_size == taped.metadata.global_scratch_size
-    assert run(disabled, inplace=True) is taped
-    explicit = run(autodiff(sum_squares, auto_replay=False, readonly_args="x"))
+    control = vtc._autodiff._enzyme_pipeline("ReverseModeCombined")
+    assert run(autodiff(sum_squares, pass_pipeline=control)).metadata.global_scratch_size == 4 * 64 * 4
+    explicit = run(autodiff(sum_squares, readonly_args="x"))
     assert explicit.metadata.global_scratch_size == 0
 
 

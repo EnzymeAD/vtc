@@ -762,7 +762,7 @@ class _AutodiffKernel:
 
     def __init__(self, kernel, *, mode: str, arg_activities: Iterable[str | None] | None,
                  tensor_shape: int | Sequence[int] | None, keep_temps: bool, pass_pipeline: str | None,
-                 opt: _TritonOpt, strong_zero: bool, auto_replay: bool):
+                 opt: _TritonOpt, strong_zero: bool):
         self._kernel = kernel
         if mode not in (_FORWARD_MODE, _REVERSE_MODE):
             raise ValueError(f"Unsupported Triton autodiff mode {mode!r}. "
@@ -781,7 +781,6 @@ class _AutodiffKernel:
             if name not in kernel.arg_names:
                 raise ValueError(f"Unknown Triton kernel argument {name!r} for EnzymeTritonOpt")
         self._opt = opt
-        self._auto_replay = auto_replay and mode == _REVERSE_MODE and pass_pipeline is None
         self._strong_zero = strong_zero
         self._pass_pipeline = pass_pipeline
         self._configured_arg_activities = _normalize_activities(arg_activities)
@@ -915,10 +914,15 @@ class _AutodiffKernel:
         outputs = spec.no_need_args()
         seeds = {i + 1: name for i, name in outputs.items() if name in seed_names}
         gradients = ()
-        if self._mode == _REVERSE_MODE and self._pass_pipeline is None and type(grid) is tuple:
+        default_reverse = self._mode == _REVERSE_MODE and self._pass_pipeline is None
+        if default_reverse and type(grid) is tuple:
             gradients = tuple(name for name, activity in zip(arg_names, activities) if activity == "enzyme_dup")
         indices = ()
-        if self._auto_replay or outputs or gradients:
+        if default_reverse or outputs:
+            # A store through another argument can overwrite a saved tile
+            # between the forward and reverse sweeps of the same launch.
+            # TODO: Relax the disjointness check for shared read-only inputs
+            # if a benchmark loses replay here. Keep the in-place output test.
             indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, self._opt,
                                     seed_names + gradients)
             for index, name in outputs.items():
@@ -938,7 +942,7 @@ class _AutodiffKernel:
                     spec = replace(spec, opt=opt)
                 # Keep shadow candidates out of immutable primal replay.
                 indices = tuple(i for i in indices if i not in shadows)
-            if self._auto_replay:
+            if default_reverse:
                 replay = tuple(i for i in indices if i not in outputs and i not in seeds)
                 if replay:
                     spec = replace(spec, opt=replace(spec.opt, noalias_args=replay))
@@ -1000,7 +1004,6 @@ class _ForwardOptions(TypedDict, total=False):
 
 
 class _DiffOptions(_ForwardOptions, total=False):
-    auto_replay: bool
     readonly_args: Sequence[str]
     allow_fp16_dot: bool
 
@@ -1026,7 +1029,6 @@ def autodiff(
     pass_pipeline: str | None = None,
     strong_zero: bool = False,
     fast_math: bool = False,
-    auto_replay: bool = True,
     readonly_args: Sequence[str] = (),
     allow_fp16_dot: bool = False,
 ) -> _AutodiffKernel | _KernelDecorator:
@@ -1043,7 +1045,7 @@ def autodiff(
     output seeds. Floating-point atomic additions preserve those seeds.
     On CUDA, synchronize concurrent accesses to gradient buffers across
     launches. The default pipeline can replace single-writer FP32 atomic
-    additions with ordinary updates even when input replay is disabled.
+    additions with ordinary updates.
     Use ``Const(value)`` for scalar arguments and inactive pointers in reverse mode.
     Set ``strong_zero=True`` to ask Enzyme to preserve zero derivative contributions
     through undefined arithmetic. This is off by default in both modes.
@@ -1051,7 +1053,7 @@ def autodiff(
     Within Enzyme-JAX, enzyme-triton-opt runs before and after differentiation.
     Use ``fast_math=True`` to detach a finite row's softmax shift.
     Reverse mode automatically reloads eligible read-only tiles from disjoint
-    CUDA PyTorch tensors. Set ``auto_replay=False`` to skip this inference.
+    CUDA PyTorch tensors.
     ``readonly_args`` independently promises that named inputs stay immutable.
     ``allow_fp16_dot=True`` permits rounding selected dot inputs to FP16.
     These options preserve the default passes. Both numerical options can
@@ -1063,8 +1065,6 @@ def autodiff(
 
     if not isinstance(strong_zero, bool):
         raise TypeError("strong_zero must be a boolean")
-    if not isinstance(auto_replay, bool):
-        raise TypeError("auto_replay must be a boolean")
     if not isinstance(allow_fp16_dot, bool) or not isinstance(fast_math, bool):
         raise TypeError("allow_fp16_dot and fast_math must be booleans")
 
@@ -1081,7 +1081,6 @@ def autodiff(
             pass_pipeline=pass_pipeline,
             opt=opt,
             strong_zero=strong_zero,
-            auto_replay=auto_replay,
         )
 
     if kernel is None:

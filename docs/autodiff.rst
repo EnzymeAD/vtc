@@ -230,8 +230,9 @@ repeat these checks. If you launch a compiled Triton kernel returned by
 ``warmup`` directly, preserve the grid, argument specialization and storage
 guarantees used at warmup.
 
-Use ``autodiff(kernel, auto_replay=False)`` to disable automatic replay,
-including for kernels with external writes that VTC cannot observe.
+If the output is a view of the input, a forward store can change a tile
+before the reverse sweep reloads it. VTC saves the original tile in this
+case. A custom pipeline can omit replay when measuring the cost of the tape.
 As with ordinary Triton launches, keep accesses within the supplied storage
 and prevent concurrent writes to inputs during the launch.
 
@@ -329,8 +330,7 @@ You can pass a single name or a sequence of names.
 
 * ``readonly_args`` lets the reverse loop reload immutable input tiles,
   eliminating matching tapes. Unmatched loops keep their original tapes.
-  This explicit promise works even with ``auto_replay=False`` or when VTC
-  cannot establish disjointness, for example with packed read-only inputs.
+  This explicit promise also works when VTC cannot establish disjointness.
   The compiler rejects visible writes through those pointers. The caller must
   rule out writes through aliases or other programs for the entire launch.
 * ``allow_fp16_dot=True`` permits rounding selected promoted dot inputs to FP16
