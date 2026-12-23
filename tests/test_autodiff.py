@@ -612,6 +612,32 @@ def test_zeroed_grad_args(fresh_triton_cache):
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+def test_broadcast_weight_gradient(fresh_triton_cache):
+    @triton.jit
+    def scale(x, w, y, rows, D: tl.constexpr):
+        i = tl.program_id(0) * 32 + tl.arange(0, 32)
+        j = tl.arange(0, 64)
+        offset = i[:, None] * D + j[None, :]
+        mask = (i[:, None] < rows) & (j[None, :] < D)
+        v = tl.load(x + offset, mask, other=0.)
+        # The normalization pullbacks share each feature's weight across rows.
+        p = tl.broadcast_to(w + j[None, :], (32, 64))
+        weight = tl.load(p, j[None, :] < D, other=0.)
+        tl.store(y + offset, v * weight, mask)
+
+    torch.manual_seed(42)
+    x = torch.randn((65, 50), device="cuda")
+    w = torch.randn(50, device="cuda")
+    dw = torch.randn_like(w)
+    seed = torch.randn_like(x)
+    expected = dw + (x * seed).sum(0)
+    compiled = autodiff(scale)[(3,)](Const(x), Duplicated(w, dw), DuplicatedNoNeed.from_seed(seed), *x.shape)
+    updates = [line for line in compiled.asm["ttir"].splitlines() if "tt.atomic_rmw" in line]
+    assert len(updates) == 1 and "tensor<1x64x!tt.ptr<f32>>" in updates[0]
+    torch.testing.assert_close(dw, expected)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
 @pytest.mark.parametrize("folded", [False, True])
 def test_reverse_triangular_reduction(fresh_triton_cache, folded):
     @triton.jit

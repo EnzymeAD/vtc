@@ -198,6 +198,14 @@ about batch and sequence offsets. For a direct store, all updates to a
 gradient must write distinct elements across sites, programs, statically
 bounded loop iterations and active lanes.
 
+For a shared FP32 gradient such as the weight of a LayerNorm, the
+same address can occur in every row of a tile. When the pointer is
+broadcast and the mask is uniform along that axis, VTC sums the rows
+locally before the atomic add. For example, 32 rows now contribute one
+update per feature per program. Other programs can still update the
+same feature. The local sum changes rounding and may handle subnormal
+inputs differently from CUDA global atomic additions.
+
 In a causal loop, several programs can contribute to one FP16 or BF16
 gradient tile. When the compiler proves a triangular access pattern, it
 can give each tile to one program. That program recomputes the contributions,
