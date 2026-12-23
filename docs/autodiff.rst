@@ -198,13 +198,13 @@ about batch and sequence offsets. For a direct store, all updates to a
 gradient must write distinct elements across sites, programs, statically
 bounded loop iterations and active lanes.
 
-For a shared FP32 gradient such as the weight of a LayerNorm, the
-same address can occur in every row of a tile. When the pointer is
-broadcast and the mask is uniform along that axis, VTC sums the rows
-locally before the atomic add. For example, 32 rows now contribute one
-update per feature per program. Other programs can still update the
-same feature. The local sum changes rounding and may handle subnormal
-inputs differently from CUDA global atomic additions.
+For LayerNorm and RMSNorm, each row in a tile contributes to the same
+FP32 weight gradient. When the pointer is broadcast and the mask is
+uniform along that axis, the default reverse pipeline sums the rows
+locally before the atomic add. For example, a program handling 32 rows
+makes one update per feature. Other programs can still update the same
+feature. The local sum changes rounding and may handle subnormal inputs
+differently from CUDA global atomic additions.
 
 In a causal loop, several programs can contribute to one FP16 or BF16
 gradient tile. When the compiler proves a triangular access pattern, it
@@ -337,6 +337,12 @@ including the second reduction in a broadcast pullback. VTC passes any
 disjoint argument positions to the post-AD ``enzyme-triton-opt`` invocation
 as ``noalias-args``. Each phase applies all selected patterns together in
 one greedy rewrite per kernel.
+
+With a known launch grid and disjoint CUDA gradient buffers, VTC also
+enables ``RemoveTritonAtomics`` by default after reverse AD. It replaces
+single-writer atomics with ordinary updates and combines shared FP32
+updates along a broadcast pointer axis. Neither requires ``fast_math``
+or a zero-initialized gradient.
 
 Transform schedules can use the same patterns in a single
 ``transform.apply_patterns`` block. For example, given a handle to the

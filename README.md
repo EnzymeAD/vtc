@@ -7,6 +7,9 @@ Both [default pipelines](docs/autodiff.rst#choosing-the-ad-pass-pipeline) run
 `enzyme-triton-opt` before and after differentiation.
 Reverse AD automatically reloads eligible immutable inputs on disjoint
 CUDA PyTorch storage. Shared inputs keep their saved values by default.
+For shared FP32 gradients such as LayerNorm and RMSNorm weights, reverse AD
+also sums contributions along a broadcast axis before the atomic add by
+default. Other programs can still update the same feature.
 Matched FP16 and BF16 dot reductions use low-precision operands and FP32
 accumulation. Check the [precision and rounding limits](docs/autodiff.rst#per-kernel-optimization-options).
 Set `fast_math=True` to treat a shared row softmax maximum as constant during AD.
