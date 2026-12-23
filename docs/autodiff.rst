@@ -337,7 +337,7 @@ You can pass a single name or a sequence of names.
   in the combined reverse kernel. Accumulation stays in FP32. This can
   underflow, overflow or change gradients. Check the input and cotangent
   ranges for the workload.
-* ``detach_softmax_shift=True`` treats the common maximum in a matching
+* ``fast_math=True`` treats the common maximum in a matching
   normalized row of exponentials as constant before differentiation.
   Use this only for finite logits. It can change derivative rounding.
   This option works with both ``fwddiff`` and ``autodiff``. VTC also runs

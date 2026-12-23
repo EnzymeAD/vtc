@@ -7,6 +7,7 @@ Both [default pipelines](docs/autodiff.rst#choosing-the-ad-pass-pipeline) run
 `enzyme-triton-opt` before and after differentiation.
 Reverse AD automatically reloads eligible immutable inputs on disjoint
 CUDA PyTorch storage. Pass `auto_replay=False` to disable this optimization.
+Set `fast_math=True` to treat a shared row softmax maximum as constant during AD.
 Use `vtc.DuplicatedNoNeed(output, seed)` for a disjoint, write-only output
 when you need only the gradients. Use `vtc.Duplicated(output, seed)` to keep
 the primal result.

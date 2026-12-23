@@ -26,11 +26,11 @@ _WRAP = "enzyme-wrap{...}"
 _OPT = "enzyme-triton-opt"
 
 
-def _enzyme_pipeline(mode: str, *, detach_softmax_shift: bool = False, post_ad: str = _OPT) -> str:
-    pre_ad = _OPT + ("{detach-softmax-shift=true}" if detach_softmax_shift else "")
+def _enzyme_pipeline(mode: str, *, fast_math: bool = False, post_ad: str = _OPT) -> str:
+    pre_ad = _OPT + ("{detach-softmax-shift=true}" if fast_math else "")
     passes = [pre_ad, _WRAP, "canonicalize"]
     # Detaching the shift introduces enzyme.ignore_derivatives in either mode.
-    if mode == _REVERSE_MODE or detach_softmax_shift:
+    if mode == _REVERSE_MODE or fast_math:
         passes.extend(("remove-unnecessary-enzyme-ops", "canonicalize"))
     passes.append(post_ad)
     if mode == _REVERSE_MODE:
@@ -90,7 +90,7 @@ class _GradientGrid:
 
 @dataclass(frozen=True)
 class _TritonOpt:
-    detach_softmax_shift: bool = False
+    fast_math: bool = False
     readonly_args: tuple[str, ...] = ()
     allow_fp16_dot: bool = False
     noalias_args: tuple[int, ...] = ()
@@ -183,7 +183,7 @@ class _DiffSpec:
         if self.opt == _TritonOpt():
             return _DEFAULT_PIPELINES[self.mode]
         post_ad = self.opt.post_ad(diff_name, self.runtime_arg_names, signature, activities)
-        return _enzyme_pipeline(self.mode, detach_softmax_shift=self.opt.detach_softmax_shift, post_ad=post_ad)
+        return _enzyme_pipeline(self.mode, fast_math=self.opt.fast_math, post_ad=post_ad)
 
 
 def _load_enzyme():
@@ -996,7 +996,7 @@ class _ForwardOptions(TypedDict, total=False):
     keep_temps: bool
     pass_pipeline: str | None
     strong_zero: bool
-    detach_softmax_shift: bool
+    fast_math: bool
 
 
 class _DiffOptions(_ForwardOptions, total=False):
@@ -1025,7 +1025,7 @@ def autodiff(
     keep_temps: bool = False,
     pass_pipeline: str | None = None,
     strong_zero: bool = False,
-    detach_softmax_shift: bool = False,
+    fast_math: bool = False,
     auto_replay: bool = True,
     readonly_args: Sequence[str] = (),
     allow_fp16_dot: bool = False,
@@ -1049,7 +1049,7 @@ def autodiff(
     through undefined arithmetic. This is off by default in both modes.
     By default Triton optimizes the primal and the public derivative TTIR.
     Within Enzyme-JAX, enzyme-triton-opt runs before and after differentiation.
-    Use ``detach_softmax_shift=True`` to detach a finite row's softmax shift.
+    Use ``fast_math=True`` to detach a finite row's softmax shift.
     Reverse mode automatically reloads eligible read-only tiles from disjoint
     CUDA PyTorch tensors. Set ``auto_replay=False`` to skip this inference.
     ``readonly_args`` independently promises that named inputs stay immutable.
@@ -1065,11 +1065,11 @@ def autodiff(
         raise TypeError("strong_zero must be a boolean")
     if not isinstance(auto_replay, bool):
         raise TypeError("auto_replay must be a boolean")
-    if not isinstance(allow_fp16_dot, bool) or not isinstance(detach_softmax_shift, bool):
-        raise TypeError("allow_fp16_dot and detach_softmax_shift must be booleans")
+    if not isinstance(allow_fp16_dot, bool) or not isinstance(fast_math, bool):
+        raise TypeError("allow_fp16_dot and fast_math must be booleans")
 
     names = (readonly_args,) if isinstance(readonly_args, str) else tuple(dict.fromkeys(readonly_args))
-    opt = _TritonOpt(detach_softmax_shift, names, allow_fp16_dot)
+    opt = _TritonOpt(fast_math, names, allow_fp16_dot)
 
     def decorator(fn: JITFunction[Any]) -> _AutodiffKernel:
         return _AutodiffKernel(
@@ -1103,7 +1103,7 @@ def fwddiff(kernel: JITFunction[Any] | None = None,
 
     Use this function as a decorator or pass a JIT kernel directly.
     Use ``Duplicated(primal, tangent)`` for each active argument.
-    This accepts the same ``strong_zero``, ``detach_softmax_shift`` and ``pass_pipeline``
+    This accepts the same ``strong_zero``, ``fast_math`` and ``pass_pipeline``
     options as ``autodiff``.
     """
     return autodiff(kernel, mode=_FORWARD_MODE, **kwargs)

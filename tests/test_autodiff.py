@@ -120,7 +120,7 @@ def test_reverse_optimization_options(monkeypatch):
     def kernel(X, BLOCK: tl.constexpr, scale, K, V, O):
         pass
 
-    diff = autodiff(kernel, readonly_args=("K", "V"), allow_fp16_dot=True, detach_softmax_shift=True)
+    diff = autodiff(kernel, readonly_args=("K", "V"), allow_fp16_dot=True, fast_math=True)
     activities = ("enzyme_dupnoneed", "enzyme_const", "enzyme_const", "enzyme_const", "enzyme_dup", "enzyme_dup")
     spec = _DiffSpec(diff._mode, tuple(kernel.arg_names), activities, ("X", "scale", "K", "V", "O"),
                      "test-version", None, False, opt=diff._opt)
@@ -144,7 +144,7 @@ def test_reverse_optimization_options(monkeypatch):
         with pytest.raises(TypeError, match="runtime pointer"):
             replace(spec, opt=autodiff(kernel, readonly_args=name)._opt).pipeline("rev", signature, runtime)
     for opt in (_TritonOpt(), replace(spec.opt, readonly_args=()),
-                replace(spec.opt, allow_fp16_dot=False), replace(spec.opt, detach_softmax_shift=False)):
+                replace(spec.opt, allow_fp16_dot=False), replace(spec.opt, fast_math=False)):
         assert _pipeline_cache_key(spec) != _pipeline_cache_key(replace(spec, opt=opt))
 
     optimized = []
@@ -163,7 +163,7 @@ def test_forward_optimization_options():
     def kernel(X):
         pass
 
-    diff = fwddiff(kernel, detach_softmax_shift=True)
+    diff = fwddiff(kernel, fast_math=True)
     spec = _DiffSpec(diff._mode, ("X",), ("enzyme_dup",), ("X",), "test-version", None, False, opt=diff._opt)
     assert spec.pipeline("fwddiffekernel", ("*fp32",), spec.arg_activities) == (
         "enzyme-triton-opt{detach-softmax-shift=true},enzyme-wrap{...},canonicalize,"
@@ -440,7 +440,8 @@ def test_autodiff_compile(mode, fresh_triton_cache):
 
 @pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
 @pytest.mark.parametrize("mode", ["ForwardMode", "ReverseModeCombined"])
-def test_optimized_softmax_compile(mode, fresh_triton_cache):
+@pytest.mark.parametrize("fast_math", [False, True])
+def test_optimized_softmax_compile(mode, fast_math, fresh_triton_cache):
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
 
@@ -454,9 +455,9 @@ def test_optimized_softmax_compile(mode, fresh_triton_cache):
     names = ("x", "out")
     source = ASTSource(softmax, signature=dict.fromkeys(names, "*fp32"))
     if mode == "ForwardMode":
-        diff = fwddiff(softmax, detach_softmax_shift=True)
+        diff = fwddiff(softmax, fast_math=fast_math)
     else:
-        diff = autodiff(softmax, detach_softmax_shift=True, readonly_args="x")
+        diff = autodiff(softmax, fast_math=fast_math, readonly_args="x")
     output = "enzyme_dup" if mode == "ForwardMode" else "enzyme_dupnoneed"
     spec = _DiffSpec(mode, names, ("enzyme_dup", output), names, _enzyme_version(), None, False, opt=diff._opt)
     with _autodiff_pipeline(spec):
@@ -465,7 +466,7 @@ def test_optimized_softmax_compile(mode, fresh_triton_cache):
     if mode == "ReverseModeCombined":
         assert binary.metadata.vtc_unused_outputs == ["out"]
     # Detaching removes the two reductions for the derivative of max.
-    assert ttir.count('"tt.reduce"') == 3
+    assert ttir.count('"tt.reduce"') == (3 if fast_math else 5)
     # In reverse only the seed-clearing store remains.
     assert ttir.count("tt.store") == (2 if mode == "ForwardMode" else 1)
     assert "enzyme." not in ttir
