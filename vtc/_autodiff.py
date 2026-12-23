@@ -26,19 +26,16 @@ _WRAP = "enzyme-wrap{...}"
 _OPT = "enzyme-triton-opt"
 
 
-def _enzyme_pipeline(mode: str, *, detach_softmax_shift: bool = False, post_ad: str = _OPT) -> str:
-    pre_ad = _OPT + ("{detach-softmax-shift=true}" if detach_softmax_shift else "")
+def _enzyme_pipeline(mode: str, *, fast_math: bool = False, post_ad: str = _OPT) -> str:
+    pre_ad = _OPT + ("{detach-softmax-shift=true}" if fast_math else "")
     passes = [pre_ad, _WRAP, "canonicalize"]
     # Detaching the shift introduces enzyme.ignore_derivatives in either mode.
-    if mode == _REVERSE_MODE or detach_softmax_shift:
+    if mode == _REVERSE_MODE or fast_math:
         passes.extend(("remove-unnecessary-enzyme-ops", "canonicalize"))
     passes.append(post_ad)
     if mode == _REVERSE_MODE:
         passes.extend(("lower-enzyme-triton", "canonicalize"))
     return ",".join(passes)
-
-
-_DEFAULT_PIPELINES = {mode: _enzyme_pipeline(mode) for mode in (_FORWARD_MODE, _REVERSE_MODE)}
 
 
 @dataclass(frozen=True)
@@ -86,27 +83,19 @@ class _GradientGrid:
     args: tuple[int, ...]
     zeroed_args: tuple[int, ...]
     bounds: tuple[int, ...]
+    constants: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
 class _TritonOpt:
-    detach_softmax_shift: bool = False
+    fast_math: bool = False
     readonly_args: tuple[str, ...] = ()
-    allow_fp16_dot: bool = False
     noalias_args: tuple[int, ...] = ()
     gradient_rows: _GradientRows | None = None
     gradient_grid: _GradientGrid | None = None
 
-    @property
-    def has_post_ad_options(self) -> bool:
-        return bool(self.readonly_args or self.allow_fp16_dot or self.noalias_args
-                    or self.gradient_rows or self.gradient_grid)
-
     def post_ad(self, diff_name: str, runtime_names: Sequence[str], signature: Sequence[str],
                 activities: Sequence[str]) -> str:
-        if not self.has_post_ad_options:
-            return _OPT
-
         # The derivative interleaves primal and shadow arguments. Triton drops
         # constexprs, including scalars specialized at launch.
         pointers = {}
@@ -131,6 +120,9 @@ class _TritonOpt:
         if grid:
             options.append(f"gradient-args={','.join(map(str, grid.args))}")
             options.append(f"gradient-grid={','.join(map(str, grid.bounds))}")
+            constants = [f"{i},{value}" for i, value in grid.constants if i in i32_args]
+            if constants:
+                options.append(f"gradient-constants={','.join(constants)}")
         if rows or grid:
             fresh = grid.zeroed_args if grid else rows.zeroed_args
             if fresh:
@@ -144,8 +136,7 @@ class _TritonOpt:
             if widths:
                 options.append(f"width-args={','.join(widths)}")
             options.extend((f"row-width={rows.width}", f"column-tiles={rows.tiles}"))
-        if self.allow_fp16_dot:
-            options.append("allow-fp16-dot=true")
+        options.append("tensor-core-reduce=true")
         return f"{_OPT}{{{' '.join(options)}}}"
 
 
@@ -180,10 +171,10 @@ class _DiffSpec:
     def pipeline(self, diff_name: str, signature: Sequence[str], activities: Sequence[str]) -> str:
         if self.pass_pipeline is not None:
             return self.pass_pipeline
-        if self.opt == _TritonOpt():
-            return _DEFAULT_PIPELINES[self.mode]
-        post_ad = self.opt.post_ad(diff_name, self.runtime_arg_names, signature, activities)
-        return _enzyme_pipeline(self.mode, detach_softmax_shift=self.opt.detach_softmax_shift, post_ad=post_ad)
+        post_ad = _OPT
+        if self.mode == _REVERSE_MODE:
+            post_ad = self.opt.post_ad(diff_name, self.runtime_arg_names, signature, activities)
+        return _enzyme_pipeline(self.mode, fast_math=self.opt.fast_math, post_ad=post_ad)
 
 
 def _load_enzyme():
@@ -685,7 +676,7 @@ def _gradient_rows(grid, positions: dict[str, int], flat_args: dict[str, tuple[A
 
 
 def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_args: dict[str, tuple[Any, ...]],
-                      zeroed: tuple[str, ...], shadows: set[int]) -> _TritonOpt:
+                      zeroed: tuple[str, ...], shadows: set[int], *, capability: int = 80) -> _TritonOpt:
     """Specialize only on verified disjoint gradient pointers and launch facts."""
     import torch
 
@@ -694,6 +685,7 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
         return opt
 
     candidates, fresh = [], []
+    dimensions = set()
     for name, index in positions.items():
         shadow = index + 1
         if shadow not in shadows:
@@ -708,10 +700,12 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
                     or dx.numel() * dx.element_size() != dx.untyped_storage().nbytes()):
                 continue
             fresh.append(shadow)
-        elif dx.dtype != torch.float32:
-            # Only FP32 has a target-specific non-atomic accumulation path.
+        elif dx.dtype not in (torch.float32, torch.float16) and not (
+                dx.dtype == torch.bfloat16 and capability >= 80):
             continue
         candidates.append(shadow)
+        if dx.ndim > 1:
+            dimensions.update(dx.shape)
 
     if not candidates:
         return opt
@@ -728,7 +722,11 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
     bounds += (1,) * (3 - len(bounds))
     if rows:
         bounds = (bounds[0], rows.tiles, 1)
-    return replace(opt, gradient_rows=rows, gradient_grid=_GradientGrid(args, tuple(fresh), bounds))
+    # Unflattening a program id and indexing a batch can use runtime shape
+    # arguments. Include their exact values in the key, never the pointer.
+    constants = tuple((i, value) for name, i in positions.items()
+                      if type(value := flat_args[name][0]) is int and 0 < value < 2**31 and value in dimensions)
+    return replace(opt, gradient_rows=rows, gradient_grid=_GradientGrid(args, tuple(fresh), bounds, constants))
 
 
 def _normalize_activity(activity: str | None) -> str | None:
@@ -762,7 +760,7 @@ class _AutodiffKernel:
 
     def __init__(self, kernel, *, mode: str, arg_activities: Iterable[str | None] | None,
                  tensor_shape: int | Sequence[int] | None, keep_temps: bool, pass_pipeline: str | None,
-                 opt: _TritonOpt, strong_zero: bool, auto_replay: bool):
+                 opt: _TritonOpt, strong_zero: bool):
         self._kernel = kernel
         if mode not in (_FORWARD_MODE, _REVERSE_MODE):
             raise ValueError(f"Unsupported Triton autodiff mode {mode!r}. "
@@ -775,13 +773,12 @@ class _AutodiffKernel:
                 raise ValueError(f"pass_pipeline must contain exactly one {_WRAP}")
             if opt != _TritonOpt():
                 raise ValueError("pass_pipeline replaces the default pipeline and cannot take EnzymeTritonOpt options")
-        if mode != _REVERSE_MODE and opt.has_post_ad_options:
-            raise ValueError("readonly_args and allow_fp16_dot require reverse mode")
+        if mode != _REVERSE_MODE and opt.readonly_args:
+            raise ValueError("readonly_args require reverse mode")
         for name in opt.readonly_args:
             if name not in kernel.arg_names:
                 raise ValueError(f"Unknown Triton kernel argument {name!r} for EnzymeTritonOpt")
         self._opt = opt
-        self._auto_replay = auto_replay and mode == _REVERSE_MODE and pass_pipeline is None
         self._strong_zero = strong_zero
         self._pass_pipeline = pass_pipeline
         self._configured_arg_activities = _normalize_activities(arg_activities)
@@ -915,10 +912,15 @@ class _AutodiffKernel:
         outputs = spec.no_need_args()
         seeds = {i + 1: name for i, name in outputs.items() if name in seed_names}
         gradients = ()
-        if self._mode == _REVERSE_MODE and self._pass_pipeline is None and type(grid) is tuple:
+        default_reverse = self._mode == _REVERSE_MODE and self._pass_pipeline is None
+        if default_reverse and type(grid) is tuple:
             gradients = tuple(name for name, activity in zip(arg_names, activities) if activity == "enzyme_dup")
         indices = ()
-        if self._auto_replay or outputs or gradients:
+        if default_reverse or outputs:
+            # A store through another argument can overwrite a saved tile
+            # between the forward and reverse sweeps of the same launch.
+            # TODO: Relax the disjointness check for shared read-only inputs
+            # if a benchmark loses replay here. Keep the in-place output test.
             indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, self._opt,
                                     seed_names + gradients)
             for index, name in outputs.items():
@@ -931,14 +933,16 @@ class _AutodiffKernel:
                     positions[name] = index
                     index += len(flat_args_by_name[name])
                 shadows = {positions[name] + 1 for name in gradients}.intersection(indices)
-                if shadows and driver.active.get_current_target().backend == "cuda":
+                target = driver.active.get_current_target() if shadows else None
+                if target is not None and target.backend == "cuda":
                     # Only the torch binder's direct pairs are known to start at zero.
                     zeroed = tuple(name for name, arg in zip(arg_names, args) if isinstance(arg, _ZeroedInput))
-                    opt = _gradient_options(spec.opt, grid, positions, flat_args_by_name, zeroed, shadows)
+                    opt = _gradient_options(spec.opt, grid, positions, flat_args_by_name, zeroed, shadows,
+                                            capability=int(target.arch))
                     spec = replace(spec, opt=opt)
                 # Keep shadow candidates out of immutable primal replay.
                 indices = tuple(i for i in indices if i not in shadows)
-            if self._auto_replay:
+            if default_reverse:
                 replay = tuple(i for i in indices if i not in outputs and i not in seeds)
                 if replay:
                     spec = replace(spec, opt=replace(spec.opt, noalias_args=replay))
@@ -996,13 +1000,11 @@ class _ForwardOptions(TypedDict, total=False):
     keep_temps: bool
     pass_pipeline: str | None
     strong_zero: bool
-    detach_softmax_shift: bool
+    fast_math: bool
 
 
 class _DiffOptions(_ForwardOptions, total=False):
-    auto_replay: bool
     readonly_args: Sequence[str]
-    allow_fp16_dot: bool
 
 
 _KernelDecorator = Callable[[JITFunction[Any]], _AutodiffKernel]
@@ -1025,10 +1027,8 @@ def autodiff(
     keep_temps: bool = False,
     pass_pipeline: str | None = None,
     strong_zero: bool = False,
-    detach_softmax_shift: bool = False,
-    auto_replay: bool = True,
+    fast_math: bool = False,
     readonly_args: Sequence[str] = (),
-    allow_fp16_dot: bool = False,
 ) -> _AutodiffKernel | _KernelDecorator:
     """Differentiate a kernel. The default mode is ``ReverseModeCombined``.
 
@@ -1042,20 +1042,20 @@ def autodiff(
     The kernel adds input gradients. Ordinary stores clear the corresponding
     output seeds. Floating-point atomic additions preserve those seeds.
     On CUDA, synchronize concurrent accesses to gradient buffers across
-    launches. The default pipeline can replace single-writer FP32 atomic
-    additions with ordinary updates even when input replay is disabled.
+    launches. The default pipeline can replace single-writer atomic
+    additions with ordinary updates, including for prefilled gradients.
     Use ``Const(value)`` for scalar arguments and inactive pointers in reverse mode.
     Set ``strong_zero=True`` to ask Enzyme to preserve zero derivative contributions
     through undefined arithmetic. This is off by default in both modes.
     By default Triton optimizes the primal and the public derivative TTIR.
     Within Enzyme-JAX, enzyme-triton-opt runs before and after differentiation.
-    Use ``detach_softmax_shift=True`` to detach a finite row's softmax shift.
+    Use ``fast_math=True`` to detach a finite row's softmax shift.
     Reverse mode automatically reloads eligible read-only tiles from disjoint
-    CUDA PyTorch tensors. Set ``auto_replay=False`` to skip this inference.
+    CUDA PyTorch tensors.
     ``readonly_args`` independently promises that named inputs stay immutable.
-    ``allow_fp16_dot=True`` permits rounding selected dot inputs to FP16.
-    These options preserve the default passes. Both numerical options can
-    change gradients and require validation for the kernel's input range.
+    Matched FP16/BF16 dot reductions use low-precision operands and an
+    FP32 accumulator. Rounding an FP32 operand can underflow or overflow.
+    Check gradients for the kernel's input and cotangent ranges.
     To replace this sequence, pass an Enzyme-JAX MLIR pipeline
     string with ``enzyme-wrap{...}`` at the point where AD should run. Triton
     fills in the entry, mode and argument activities for each specialization.
@@ -1063,13 +1063,11 @@ def autodiff(
 
     if not isinstance(strong_zero, bool):
         raise TypeError("strong_zero must be a boolean")
-    if not isinstance(auto_replay, bool):
-        raise TypeError("auto_replay must be a boolean")
-    if not isinstance(allow_fp16_dot, bool) or not isinstance(detach_softmax_shift, bool):
-        raise TypeError("allow_fp16_dot and detach_softmax_shift must be booleans")
+    if not isinstance(fast_math, bool):
+        raise TypeError("fast_math must be a boolean")
 
     names = (readonly_args,) if isinstance(readonly_args, str) else tuple(dict.fromkeys(readonly_args))
-    opt = _TritonOpt(detach_softmax_shift, names, allow_fp16_dot)
+    opt = _TritonOpt(fast_math, names)
 
     def decorator(fn: JITFunction[Any]) -> _AutodiffKernel:
         return _AutodiffKernel(
@@ -1081,7 +1079,6 @@ def autodiff(
             pass_pipeline=pass_pipeline,
             opt=opt,
             strong_zero=strong_zero,
-            auto_replay=auto_replay,
         )
 
     if kernel is None:
@@ -1103,7 +1100,7 @@ def fwddiff(kernel: JITFunction[Any] | None = None,
 
     Use this function as a decorator or pass a JIT kernel directly.
     Use ``Duplicated(primal, tangent)`` for each active argument.
-    This accepts the same ``strong_zero``, ``detach_softmax_shift`` and ``pass_pipeline``
+    This accepts the same ``strong_zero``, ``fast_math`` and ``pass_pipeline``
     options as ``autodiff``.
     """
     return autodiff(kernel, mode=_FORWARD_MODE, **kwargs)

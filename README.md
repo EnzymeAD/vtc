@@ -6,7 +6,10 @@ reverse mode. Both take the same launch grid as the original Triton kernel.
 Both [default pipelines](docs/autodiff.rst#choosing-the-ad-pass-pipeline) run
 `enzyme-triton-opt` before and after differentiation.
 Reverse AD automatically reloads eligible immutable inputs on disjoint
-CUDA PyTorch storage. Pass `auto_replay=False` to disable this optimization.
+CUDA PyTorch storage. Shared inputs keep their saved values by default.
+Matched FP16 and BF16 dot reductions use low-precision operands and FP32
+accumulation. Check the [precision and rounding limits](docs/autodiff.rst#per-kernel-optimization-options).
+Set `fast_math=True` to treat a shared row softmax maximum as constant during AD.
 Use `vtc.DuplicatedNoNeed(output, seed)` for a disjoint, write-only output
 when you need only the gradients. Use `vtc.Duplicated(output, seed)` to keep
 the primal result.
@@ -19,7 +22,7 @@ default in both modes.
 VTC requires the Triton-enabled `enzyme-ad` wheel pinned in
 [`pyproject.toml`](pyproject.toml). To build it, activate your Python
 environment and run these commands from the VTC checkout. Git, Bazel and
-the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/d8cfe983f45d69c18401f8c5bb2e5e1c94fd2c56/README.md#building-from-source)
+the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/9fafda2ff3b60d2cee794e8100cfcd9ec25b4f30/README.md#building-from-source)
 must already be installed.
 
 ```sh
@@ -41,7 +44,7 @@ If you have the matching compiler wheel, skip the build and run
 ### Build the compiler from Git
 
 The [installer](scripts/install_enzyme.py) shallow-clones
-[`vim/triton-ad-wheel` at `d8cfe983f`](https://github.com/EnzymeAD/Enzyme-JAX/commit/d8cfe983f45d69c18401f8c5bb2e5e1c94fd2c56),
+[`vim/triton-ad-wheel` at `9fafda2ff`](https://github.com/EnzymeAD/Enzyme-JAX/commit/9fafda2ff3b60d2cee794e8100cfcd9ec25b4f30),
 which pins Enzyme [`9ff085c86`](https://github.com/EnzymeAD/Enzyme/commit/9ff085c86b17bfd1166d6e901c57385f04e2eb21).
 It builds `//:wheel` for the running Python and installs the wheel into
 that same environment. The checkout is cached under `$XDG_CACHE_HOME/vtc`

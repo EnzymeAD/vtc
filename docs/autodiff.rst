@@ -166,15 +166,18 @@ On CUDA, VTC checks PyTorch gradient buffers for disjoint storage before
 specializing the post-AD ``enzyme-triton-opt`` pass. For a tuple grid, VTC
 supplies upper bounds on all three program axes. For dense rows with a
 runtime stride it can instead supply the exact row width and column tile
-count. The compiler uses this information to prove that distinct programs
-and active lanes write distinct elements, even for masked, multidimensional
-tiles. Shared or unproven accesses retain their atomic updates.
+count. VTC also specializes on exact runtime i32 arguments matching
+multidimensional gradient shapes. These facts let the compiler reason
+about batch and sequence offsets. All updates to a gradient must write
+distinct elements across sites, programs, statically bounded loop
+iterations and active lanes. Shared or unproven writes stay atomic.
 
 For the wrapper's fresh, zeroed FP16, BF16 and FP32 gradients, one writer
 can store the contribution directly. Raw ``vtc.autodiff`` preserves existing
-gradients. For a disjoint FP32 buffer with one writer, the compiler can
-replace the atomic with an ordinary load, addition and store. The addition
-retains CUDA's global FP32 atomic rounding and subnormal behavior.
+gradients. For disjoint FP16, BF16 (SM80 and newer) and FP32 buffers with
+one writer, the compiler can replace an atomic with an ordinary load,
+addition and store. The addition preserves the input rounding and the
+subnormal behavior of CUDA global atomic adds for each type.
 Both paths preserve the primal inputs. The single-writer proof covers
 one launch. Synchronize other streams before accessing these gradient
 buffers. If concurrent launches rely on atomic accumulation, use an
@@ -230,8 +233,9 @@ repeat these checks. If you launch a compiled Triton kernel returned by
 ``warmup`` directly, preserve the grid, argument specialization and storage
 guarantees used at warmup.
 
-Use ``autodiff(kernel, auto_replay=False)`` to disable automatic replay,
-including for kernels with external writes that VTC cannot observe.
+If the output is a view of the input, a forward store can change a tile
+before the reverse sweep reloads it. VTC saves the original tile in this
+case. A custom pipeline can omit replay when measuring the cost of the tape.
 As with ordinary Triton launches, keep accesses within the supplied storage
 and prevent concurrent writes to inputs during the launch.
 
@@ -270,12 +274,13 @@ places or in neither.
 
 Inside Enzyme-JAX, both modes run ``enzyme-triton-opt`` before differentiation
 and again on the cleaned-up derivative. Reverse mode runs the second pass
-before lowering any remaining tapes to global scratch. The
-default reverse pipeline is
+before lowering any remaining tapes to global scratch. For a derivative
+named ``rev``, the default reverse pipeline without additional launch
+facts is
 
 .. code-block:: text
 
-   enzyme-triton-opt,enzyme-wrap{...},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt,lower-enzyme-triton,canonicalize
+   enzyme-triton-opt,enzyme-wrap{...},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=rev tensor-core-reduce=true},lower-enzyme-triton,canonicalize
 
 The default forward pipeline is
 
@@ -284,8 +289,7 @@ The default forward pipeline is
    enzyme-triton-opt,enzyme-wrap{...},canonicalize,enzyme-triton-opt
 
 The optimizer folds sums along the unit axis created by ``tt.expand_dims``,
-including the second reduction in a broadcast pullback. It preserves gradient
-accumulation and the precision of dot products by default. VTC passes any
+including the second reduction in a broadcast pullback. VTC passes any
 disjoint argument positions to the post-AD ``enzyme-triton-opt`` invocation
 as ``noalias-args``. Each phase applies all selected patterns together in
 one greedy rewrite per kernel.
@@ -299,51 +303,53 @@ derivative and a launch-wide disjointness guarantee for argument 0,
    transform.apply_patterns to %derivative {
      transform.apply_patterns.enzyme_triton.fold_expanded_sum
      transform.apply_patterns.enzyme_triton.replay_immutable_load <function = "rev", noalias_args = [0]>
+     transform.apply_patterns.enzyme_triton.tensor_core_reduce <function = "rev">
    } : !transform.any_op
 
-The same prefix also provides ``detach_softmax_shift``, ``narrow_dot_inputs``,
+The same prefix also provides ``detach_softmax_shift``,
 ``store_zeroed_gradient`` for dense rows and ``remove_atomics`` for general
 tiles. A custom schedule must supply its own argument guarantees, including
 the three grid bounds and the disjoint gradient pointers for ``remove_atomics``.
 Only list gradients known to start at positive zero in ``zeroed_args``.
+Supply exact i32 values as index and value pairs in ``gradient_constants``.
 
 Per-kernel optimization options
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The following options configure ``enzyme-triton-opt`` while keeping Triton's
-native optimizations and the default Enzyme cleanup and tape lowering.
-Each configuration has a separate compilation cache entry.
+The default reverse pipeline runs ``TensorCoreReduce`` on the combined
+kernel. It follows an FP16 or BF16 loop accumulator to its own yield.
+For a matched update such as ``acc = alpha * acc + beta * dot(A, B)``,
+the dot uses low-precision inputs and the scales and running sum use
+FP32. The rewrite also handles a pair of dots, an FP32 gate and a
+directly following lane sum. It preserves the external buffer types.
+
+This changes rounding. A genuinely FP32 operand rounded to FP16 can
+underflow or overflow. A matching forward loop inside the combined kernel
+can also change its result. Check the primal and cotangent ranges.
+Use a custom pipeline without ``tensor-core-reduce`` if you require the
+original rounding.
 
 .. code-block:: python
 
-   # Disjoint CUDA tensors can use automatic replay.
    reverse = autodiff(attention_stream)
-
-   # The caller guarantees these inputs remain immutable.
    reverse = autodiff(attention_stream, readonly_args=("K", "V"))
+   softmax_vjp = autodiff(softmax, fast_math=True)
 
-Use the original kernel argument names in ``readonly_args``. VTC resolves
-them after specialization and accounts for shadow arguments. For example,
-K and V become positions 2 and 4 in ``(Q, dQ, K, dK, V, dV, O, dO)``.
-You can pass a single name or a sequence of names.
+* ``readonly_args`` is an explicit promise of launch-wide immutability
+  for the named reverse-mode inputs. The caller must rule out writes
+  through aliases. This allows replay even when VTC cannot prove that
+  the arguments have separate storage. The compiler rejects visible writes
+  through those arguments. Use original kernel argument names. VTC
+  resolves them after specialization and accounts for shadow arguments.
+  For example, K and V become positions 2 and 4 in
+  ``(Q, dQ, K, dK, V, dV, O, dO)``.
+* ``fast_math`` defaults to ``False``. Enabling it detaches the common
+  maximum of a matched normalized row of exponentials before AD. Use
+  this for finite logits. It can change derivative rounding. This is the
+  only optimization controlled by this option. It works with both
+  ``fwddiff`` and ``autodiff``. VTC also removes the marker after forward AD.
 
-* ``readonly_args`` lets the reverse loop reload immutable input tiles,
-  eliminating matching tapes. Unmatched loops keep their original tapes.
-  This explicit promise works even with ``auto_replay=False`` or when VTC
-  cannot establish disjointness, for example with packed read-only inputs.
-  The compiler rejects visible writes through those pointers. The caller must
-  rule out writes through aliases or other programs for the entire launch.
-* ``allow_fp16_dot=True`` permits rounding selected promoted dot inputs to FP16
-  in the combined reverse kernel. Accumulation stays in FP32. This can
-  underflow, overflow or change gradients. Check the input and cotangent
-  ranges for the workload.
-* ``detach_softmax_shift=True`` treats the common maximum in a matching
-  normalized row of exponentials as constant before differentiation.
-  Use this only for finite logits. It can change derivative rounding.
-  This option works with both ``fwddiff`` and ``autodiff``. VTC also runs
-  ``remove-unnecessary-enzyme-ops`` after forward AD to remove the marker.
-
-The first two options require combined reverse mode.
+Each configuration has a separate compilation cache entry.
 
 Use the pinned compiler wheel for both modes. A missing default pass fails
 compilation even for kernels without a tape.
