@@ -14,6 +14,10 @@ Use `vtc.DuplicatedNoNeed(output, seed)` for a disjoint, write-only output
 when you need only the gradients. Use `vtc.Duplicated(output, seed)` to keep
 the primal result. With a CUDA PyTorch cotangent, pass
 `vtc.DuplicatedNoNeed.from_seed(seed)` to omit the output and preserve the seed.
+If you initialize dQ, dK and dV to zero before every launch, use
+`vtc.autodiff(kernel, zeroed_grad_args=("q", "k", "v"))` with the kernel's
+input names. A proven single writer can then skip reading the old gradient.
+Omit the option to accumulate into existing gradients.
 For masked operations with invalid values on inactive lanes, enable strong
 zero with `vtc.autodiff(kernel, strong_zero=True)`. This option is off by
 default in both modes.
@@ -89,7 +93,7 @@ a primal buffer, VTC retries with ordinary scratch. The wrapper borrows aligned,
 disjoint, contiguous cotangents when the compiled pullback only reads them.
 Otherwise it supplies private copies. On CUDA the compiler can store
 directly into the wrapper's zeroed gradient buffers when it proves each
-element has one writer, including for masked tiles. Raw `vtc.autodiff` still
+element has one writer, including for masked tiles. By default, raw `vtc.autodiff`
 adds to existing gradients. For disjoint FP32 gradients with one writer
 it can use an ordinary load, addition and store.
 Keep binders pure and use outputs only

@@ -108,7 +108,7 @@ For the vector-add kernel above:
    dy = torch.zeros_like(y)
    doutput = torch.ones_like(output)
 
-   autodiff(add_kernel)[grid](
+   autodiff(add_kernel, zeroed_grad_args=("x_ptr", "y_ptr"))[grid](
        Duplicated(x, dx),
        Duplicated(y, dy),
        Duplicated(output, doutput),
@@ -118,6 +118,11 @@ For the vector-add kernel above:
 
    # The kernel sets output to x + y.
    # The kernel adds one to dx and dy, then clears doutput.
+
+Here ``zeroed_grad_args`` names the two inputs whose gradient buffers the
+caller has already zeroed. Omit an input from this tuple when accumulating
+into a prefilled buffer. A gradient that starts at zero on the first launch
+may already contain contributions on the second.
 
 When you need only gradients, use ``DuplicatedNoNeed(output, seed)`` for a
 write-only output. This reverse-mode activity still supplies a pointer pair.
@@ -172,7 +177,8 @@ case. Ordinary non-atomic output stores must be race-free across the grid.
 
 On CUDA, VTC checks PyTorch gradient buffers for disjoint storage before
 specializing the post-AD ``enzyme-triton-opt`` pass. For a tuple grid, VTC
-supplies upper bounds on all three program axes. For dense rows with a
+supplies upper bounds on all three program axes. With ``zeroed_grad_args``,
+VTC also resolves callable grids before specialization. For dense rows with a
 runtime stride it can instead supply the exact row width and column tile
 count. VTC also specializes on exact runtime i32 arguments matching
 multidimensional gradient shapes. These facts let the compiler reason
@@ -189,9 +195,9 @@ be safe to repeat. For example, a seed that another program clears blocks
 the rewrite. Use ``DuplicatedNoNeed.from_seed`` for a write-only output
 when you want to preserve its seed. Unproven shared updates stay atomic.
 
-For the wrapper's fresh, zeroed FP16, BF16 and FP32 gradients, one writer
-can store the contribution directly. Raw ``vtc.autodiff`` preserves existing
-gradients. For disjoint FP16, BF16 (SM80 and newer) and FP32 buffers with
+For fresh, zeroed FP16, BF16 and FP32 gradients, one writer can store the
+contribution directly. Direct ``vtc.autodiff`` launches preserve existing
+gradients by default. For disjoint FP16, BF16 (SM80 and newer) and FP32 buffers with
 one writer, the compiler can replace an atomic with an ordinary load,
 addition and store. The addition preserves the input rounding and the
 subnormal behavior of CUDA global atomic adds for each type.
@@ -355,6 +361,7 @@ original rounding.
 
    reverse = autodiff(attention_stream)
    reverse = autodiff(attention_stream, readonly_args=("K", "V"))
+   fresh = autodiff(attention_stream, zeroed_grad_args=("Q", "K", "V"))
    softmax_vjp = autodiff(softmax, fast_math=True)
 
 * ``readonly_args`` is an explicit promise of launch-wide immutability
@@ -365,6 +372,14 @@ original rounding.
   resolves them after specialization and accounts for shadow arguments.
   For example, K and V become positions 2 and 4 in
   ``(Q, dQ, K, dK, V, dV, O, dO)``.
+* ``zeroed_grad_args`` promises that the gradient buffers of the named
+  ``Duplicated`` inputs contain positive zero before every reverse launch.
+  Use the primal argument names. In the example these identify dQ, dK
+  and dV at positions 1, 3 and 5. VTC can skip loading the old value for
+  a disjoint gradient with one proven writer. Keep the zero initialization
+  because shared updates can still use atomics and masks can leave elements
+  unwritten. This option neither allocates nor clears memory. It is independent
+  of ``readonly_args``, which describes the primal.
 * ``fast_math`` defaults to ``False``. Enabling it detaches the common
   maximum of a matched normalized row of exponentials before AD. Use
   this for finite logits. It can change derivative rounding. This is the

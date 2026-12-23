@@ -100,6 +100,7 @@ class _GradientGrid:
 class _TritonOpt:
     fast_math: bool = False
     readonly_args: tuple[str, ...] = ()
+    zeroed_grad_args: tuple[str, ...] = ()
     noalias_args: tuple[int, ...] = ()
     gradient_rows: _GradientRows | None = None
     gradient_grid: _GradientGrid | None = None
@@ -783,9 +784,9 @@ class _AutodiffKernel:
                 raise ValueError(f"pass_pipeline must contain exactly one {_WRAP}")
             if opt != _TritonOpt():
                 raise ValueError("pass_pipeline replaces the default pipeline and cannot take EnzymeTritonOpt options")
-        if mode != _REVERSE_MODE and opt.readonly_args:
-            raise ValueError("readonly_args require reverse mode")
-        for name in opt.readonly_args:
+        if mode != _REVERSE_MODE and (opt.readonly_args or opt.zeroed_grad_args):
+            raise ValueError("readonly_args and zeroed_grad_args require reverse mode")
+        for name in (*opt.readonly_args, *opt.zeroed_grad_args):
             if name not in kernel.arg_names:
                 raise ValueError(f"Unknown Triton kernel argument {name!r} for EnzymeTritonOpt")
         self._opt = opt
@@ -838,6 +839,8 @@ class _AutodiffKernel:
             if self._configured_arg_activities is not None and idx < len(args):
                 configured = self._configured_arg_activities[idx]
             compile_arg, flat_args, activity = _flatten_arg(arg, configured)
+            if name in self._opt.zeroed_grad_args and activity != "enzyme_dup":
+                raise TypeError(f"zeroed_grad_args requires a Duplicated input, got {name!r}")
             if activity == "enzyme_dupnoneed":
                 if self._mode != _REVERSE_MODE:
                     raise TypeError("DuplicatedNoNeed requires reverse mode")
@@ -923,6 +926,9 @@ class _AutodiffKernel:
         seeds = {i + 1: name for i, name in outputs.items() if name in seed_names}
         gradients = ()
         default_reverse = self._mode == _REVERSE_MODE and self._pass_pipeline is None
+        if self._opt.zeroed_grad_args and callable(grid):
+            # Use the same launch bounds for the single-writer proof and execution.
+            grid = grid(bound_args)
         if default_reverse and type(grid) is tuple:
             gradients = tuple(name for name, activity in zip(arg_names, activities) if activity == "enzyme_dup")
         indices = ()
@@ -945,8 +951,8 @@ class _AutodiffKernel:
                 shadows = {positions[name] + 1 for name in gradients}.intersection(indices)
                 target = driver.active.get_current_target() if shadows else None
                 if target is not None and target.backend == "cuda":
-                    # Only the torch binder's direct pairs are known to start at zero.
-                    zeroed = tuple(name for name, arg in zip(arg_names, args) if isinstance(arg, _ZeroedInput))
+                    zeroed = self._opt.zeroed_grad_args + tuple(
+                        name for name, arg in zip(arg_names, args) if isinstance(arg, _ZeroedInput))
                     opt = _gradient_options(spec.opt, grid, positions, flat_args_by_name, zeroed, shadows,
                                             capability=int(target.arch))
                     spec = replace(spec, opt=opt)
@@ -1017,6 +1023,7 @@ class _ForwardOptions(TypedDict, total=False):
 
 class _DiffOptions(_ForwardOptions, total=False):
     readonly_args: Sequence[str]
+    zeroed_grad_args: Sequence[str]
 
 
 _KernelDecorator = Callable[[JITFunction[Any]], _AutodiffKernel]
@@ -1041,6 +1048,7 @@ def autodiff(
     strong_zero: bool = False,
     fast_math: bool = False,
     readonly_args: Sequence[str] = (),
+    zeroed_grad_args: Sequence[str] = (),
 ) -> _AutodiffKernel | _KernelDecorator:
     """Differentiate a kernel. The default mode is ``ReverseModeCombined``.
 
@@ -1067,6 +1075,9 @@ def autodiff(
     Reverse mode automatically reloads eligible read-only tiles from disjoint
     CUDA PyTorch tensors.
     ``readonly_args`` independently promises that named inputs stay immutable.
+    ``zeroed_grad_args`` promises that the named Duplicated inputs' gradient
+    buffers start at positive zero on every launch. A proven single writer
+    can then store directly. The caller still initializes the buffers.
     Matched FP16/BF16 dot reductions use low-precision operands and an
     FP32 accumulator. Rounding an FP32 operand can underflow or overflow.
     Check gradients for the kernel's input and cotangent ranges.
@@ -1080,8 +1091,10 @@ def autodiff(
     if not isinstance(fast_math, bool):
         raise TypeError("fast_math must be a boolean")
 
-    names = (readonly_args,) if isinstance(readonly_args, str) else tuple(dict.fromkeys(readonly_args))
-    opt = _TritonOpt(fast_math, names)
+    def names(args: Sequence[str]) -> tuple[str, ...]:
+        return (args,) if isinstance(args, str) else tuple(dict.fromkeys(args))
+
+    opt = _TritonOpt(fast_math=fast_math, readonly_args=names(readonly_args), zeroed_grad_args=names(zeroed_grad_args))
 
     def decorator(fn: JITFunction[Any]) -> _AutodiffKernel:
         return _AutodiffKernel(

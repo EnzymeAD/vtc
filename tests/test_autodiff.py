@@ -178,6 +178,24 @@ def test_forward_optimization_options():
         autodiff(kernel, fast_math="false")
 
 
+def test_zeroed_grad_args_validation():
+    @triton.jit
+    def kernel(x):
+        pass
+
+    with pytest.raises(ValueError, match="require reverse mode"):
+        autodiff(kernel, mode="ForwardMode", zeroed_grad_args="x")
+    with pytest.raises(ValueError, match="Unknown Triton kernel argument"):
+        autodiff(kernel, zeroed_grad_args=("dx",))
+    with pytest.raises(ValueError, match="pass_pipeline replaces"):
+        autodiff(kernel, pass_pipeline="enzyme-wrap{...}", zeroed_grad_args="x")
+    reverse = autodiff(zeroed_grad_args=("x", "x"), readonly_args="x")(kernel)
+    assert reverse._opt.zeroed_grad_args == ("x",)
+    for arg in (Const(object()), DuplicatedNoNeed(object(), object())):
+        with pytest.raises(TypeError, match="zeroed_grad_args requires a Duplicated input"):
+            reverse._flatten_args((), {"x": arg})
+
+
 def test_concurrent_pipelines_isolate_alias_specializations(monkeypatch):
     monkeypatch.setattr(triton.knobs.runtime, "add_stages_inspection_hook", None)
     taped = _DiffSpec("ReverseModeCombined", ("x",), ("enzyme_dup",), ("x",), "test", None, False)
@@ -545,6 +563,41 @@ def test_reverse_borrowed_seed(fresh_triton_cache):
         assert compiled.metadata.vtc_readonly_seeds == ["y"]
         torch.testing.assert_close(seed, saved)
         torch.testing.assert_close(dx, 2 * x * saved)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+def test_zeroed_grad_args(fresh_triton_cache):
+    @triton.jit
+    def add_bias(x, BLOCK: tl.constexpr, bias, out):
+        j = tl.arange(0, BLOCK)
+        i = tl.program_id(0) * BLOCK + j
+        x_i = tl.load(x + i, i < 59, 0.)
+        tl.store(out + i, x_i + tl.load(bias + j), i < 59)
+
+    x = torch.randn(64, device="cuda")
+    bias = torch.randn(32, device="cuda")
+    seed = torch.ones_like(x)
+    reverse = autodiff(add_bias)
+    fresh = autodiff(add_bias, zeroed_grad_args=("x", "bias"))
+    bias_only = autodiff(add_bias, zeroed_grad_args="bias")
+    for diff, initial in ((reverse, 3.), (fresh, 0.), (bias_only, 5.), (reverse, 7.)):
+        dx = torch.full_like(x, initial)
+        bias_initial = initial if diff is reverse else 0.
+        db = torch.full_like(bias, bias_initial)
+        grid = Mock(return_value=(2,))
+        compiled = diff[grid if diff is fresh else (2,)](
+            x=Duplicated(x, dx), BLOCK=32, bias=Duplicated(bias, db), out=DuplicatedNoNeed.from_seed(seed))
+        if diff is fresh:
+            grid.assert_called_once()
+        ir = compiled.asm["ttir"]
+        # Only x has one writer. Both programs still add into bias.
+        assert ir.count("tt.atomic_rmw") == 1
+        assert ir.count("tt.load") == (1 if diff is fresh else 2)
+        expected = torch.ones_like(x)
+        expected[59:] = 0
+        torch.testing.assert_close(dx, expected + initial)
+        torch.testing.assert_close(db, expected.view(2, 32).sum(0) + bias_initial)
+        torch.testing.assert_close(seed, torch.ones_like(seed))
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
