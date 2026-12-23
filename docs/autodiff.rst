@@ -166,15 +166,18 @@ On CUDA, VTC checks PyTorch gradient buffers for disjoint storage before
 specializing the post-AD ``enzyme-triton-opt`` pass. For a tuple grid, VTC
 supplies upper bounds on all three program axes. For dense rows with a
 runtime stride it can instead supply the exact row width and column tile
-count. The compiler uses this information to prove that distinct programs
-and active lanes write distinct elements, even for masked, multidimensional
-tiles. Shared or unproven accesses retain their atomic updates.
+count. VTC also specializes on exact runtime i32 arguments matching
+multidimensional gradient shapes. These facts let the compiler reason
+about batch and sequence offsets. All updates to a gradient must write
+distinct elements across sites, programs, statically bounded loop
+iterations and active lanes. Shared or unproven writes stay atomic.
 
 For the wrapper's fresh, zeroed FP16, BF16 and FP32 gradients, one writer
 can store the contribution directly. Raw ``vtc.autodiff`` preserves existing
-gradients. For a disjoint FP32 buffer with one writer, the compiler can
-replace the atomic with an ordinary load, addition and store. The addition
-retains CUDA's global FP32 atomic rounding and subnormal behavior.
+gradients. For disjoint FP16, BF16 (SM80 and newer) and FP32 buffers with
+one writer, the compiler can replace an atomic with an ordinary load,
+addition and store. The addition preserves the input rounding and the
+subnormal behavior of CUDA global atomic adds for each type.
 Both paths preserve the primal inputs. The single-writer proof covers
 one launch. Synchronize other streams before accessing these gradient
 buffers. If concurrent launches rely on atomic accumulation, use an
@@ -308,6 +311,7 @@ The same prefix also provides ``detach_softmax_shift``,
 tiles. A custom schedule must supply its own argument guarantees, including
 the three grid bounds and the disjoint gradient pointers for ``remove_atomics``.
 Only list gradients known to start at positive zero in ``zeroed_args``.
+Supply exact i32 values as index and value pairs in ``gradient_constants``.
 
 Per-kernel optimization options
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -312,7 +312,8 @@ def test_zeroed_row_gradients(monkeypatch, dtype):
     # Same input and launch, but raw VTC has to accumulate a prior gradient.
     dx = torch.full_like(x, 7)
     vjp[grid(x, 48)](vtc.Duplicated(x, dx), vtc.DuplicatedNoNeed(y, seed.clone()), 48, 48, 32)
-    assert "tt.atomic_rmw" in kernels[-1].asm["ttir"]
+    assert "tt.atomic_rmw" not in kernels[-1].asm["ttir"]
+    assert "tt.elementwise_inline_asm" in kernels[-1].asm["ttir"]
     assert (dx == 8).all()
 
     # Compare the raw CUDA atomic against the generated store, including
@@ -321,7 +322,11 @@ def test_zeroed_row_gradients(monkeypatch, dtype):
     seed[0, :8] = torch.tensor([0., -0., tiny, -tiny, tiny / 2, -tiny / 2, torch.inf, -torch.inf],
                                dtype=dtype, device=x.device)
     dx.zero_()
-    vjp[grid(x, 48)](vtc.Duplicated(x, dx), vtc.DuplicatedNoNeed(y, seed.clone()), 48, 48, 32)
+    # A custom pipeline without writer facts retains the CUDA atomic.
+    pipeline = vtc._autodiff._enzyme_pipeline("ReverseModeCombined")
+    control = vtc.autodiff(copy_rows, pass_pipeline=pipeline)
+    atomic = control[grid(x, 48)](vtc.Duplicated(x, dx), vtc.DuplicatedNoNeed(y, seed.clone()), 48, 48, 32)
+    assert "tt.atomic_rmw" in atomic.asm["ttir"]
     (actual,) = torch.autograd.grad(copy(x, 48), x, seed)
     assert torch.equal(actual.view(torch.int16), dx.view(torch.int16))
 
@@ -341,16 +346,17 @@ def test_gradient_grid_facts():
     # pointers for the general proof instead of optimizing just one buffer.
     both = infer((4, 2), zeroed=("x", "w"), disjoint={1, 4})
     assert both.gradient_rows == infer((4, 2)).gradient_rows
-    assert both.gradient_grid == ad._GradientGrid((1, 4), (1, 4), (4, 2, 1))
+    assert both.gradient_grid == ad._GradientGrid((1, 4), (1, 4), (4, 2, 1), ((2, 48),))
     mixed = infer((4, 2), disjoint={1, 4})
-    assert mixed.gradient_grid == ad._GradientGrid((1, 4), (1,), (4, 2, 1))
+    assert mixed.gradient_grid == ad._GradientGrid((1, 4), (1,), (4, 2, 1), ((2, 48),))
     post = mixed.post_ad("rev", ("x", "n", "w"), ("*fp32", "i32", "*fp32"),
                          ("enzyme_dup", "enzyme_const", "enzyme_dup"))
-    assert post == ("enzyme-triton-opt{function=rev gradient-args=1,4 gradient-grid=4,2,1 "
+    assert post == ("enzyme-triton-opt{function=rev gradient-args=1,4 "
+                    "gradient-grid=4,2,1 gradient-constants=2,48 "
                     "zeroed-args=1 fp32-atomic-ftz=true cuda-atomic-add=true "
                     "width-args=2 row-width=48 column-tiles=2 tensor-core-reduce=true}")
     raw = infer((3, 2), zeroed=(), disjoint={1, 4})
-    assert raw.gradient_grid == ad._GradientGrid((1, 4), (), (4, 2, 1))
+    assert raw.gradient_grid == ad._GradientGrid((1, 4), (), (4, 2, 1), ((2, 48),))
     assert raw == infer((4, 2, 1), zeroed=(), disjoint={1, 4})
     assert raw != infer((4, 2, 2), zeroed=(), disjoint={1, 4})
     assert infer((2**31 - 1,)).gradient_grid.bounds == (2**31 - 1, 1, 1)
@@ -361,7 +367,10 @@ def test_gradient_grid_facts():
     assert infer((4,), shadow=dx.half()) == ad._TritonOpt()
     for dtype in (torch.float16, torch.bfloat16):
         raw = {"x": (x.to(dtype), dx.to(dtype))}
-        assert ad._gradient_options(ad._TritonOpt(), (4,), {"x": 0}, raw, (), {1}) == ad._TritonOpt()
+        facts = ad._gradient_options(ad._TritonOpt(), (4,), {"x": 0}, raw, (), {1})
+        assert facts.gradient_grid == ad._GradientGrid((1,), (), (4, 1, 1))
+        if dtype == torch.bfloat16:
+            assert ad._gradient_options(ad._TritonOpt(), (4,), {"x": 0}, raw, (), {1}, capability=75) == ad._TritonOpt()
     assert infer((4,), shadow=dx[:2]) == ad._TritonOpt()
     assert infer((4,), shadow=dx.t()) == ad._TritonOpt()
     assert infer((4,), shadow=dx.flatten()[1:], zeroed=()) == ad._TritonOpt()

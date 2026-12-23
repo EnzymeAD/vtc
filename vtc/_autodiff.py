@@ -83,6 +83,7 @@ class _GradientGrid:
     args: tuple[int, ...]
     zeroed_args: tuple[int, ...]
     bounds: tuple[int, ...]
+    constants: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -119,6 +120,9 @@ class _TritonOpt:
         if grid:
             options.append(f"gradient-args={','.join(map(str, grid.args))}")
             options.append(f"gradient-grid={','.join(map(str, grid.bounds))}")
+            constants = [f"{i},{value}" for i, value in grid.constants if i in i32_args]
+            if constants:
+                options.append(f"gradient-constants={','.join(constants)}")
         if rows or grid:
             fresh = grid.zeroed_args if grid else rows.zeroed_args
             if fresh:
@@ -672,7 +676,7 @@ def _gradient_rows(grid, positions: dict[str, int], flat_args: dict[str, tuple[A
 
 
 def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_args: dict[str, tuple[Any, ...]],
-                      zeroed: tuple[str, ...], shadows: set[int]) -> _TritonOpt:
+                      zeroed: tuple[str, ...], shadows: set[int], *, capability: int = 80) -> _TritonOpt:
     """Specialize only on verified disjoint gradient pointers and launch facts."""
     import torch
 
@@ -681,6 +685,7 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
         return opt
 
     candidates, fresh = [], []
+    dimensions = set()
     for name, index in positions.items():
         shadow = index + 1
         if shadow not in shadows:
@@ -695,10 +700,12 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
                     or dx.numel() * dx.element_size() != dx.untyped_storage().nbytes()):
                 continue
             fresh.append(shadow)
-        elif dx.dtype != torch.float32:
-            # Only FP32 has a target-specific non-atomic accumulation path.
+        elif dx.dtype not in (torch.float32, torch.float16) and not (
+                dx.dtype == torch.bfloat16 and capability >= 80):
             continue
         candidates.append(shadow)
+        if dx.ndim > 1:
+            dimensions.update(dx.shape)
 
     if not candidates:
         return opt
@@ -715,7 +722,11 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
     bounds += (1,) * (3 - len(bounds))
     if rows:
         bounds = (bounds[0], rows.tiles, 1)
-    return replace(opt, gradient_rows=rows, gradient_grid=_GradientGrid(args, tuple(fresh), bounds))
+    # Unflattening a program id and indexing a batch can use runtime shape
+    # arguments. Include their exact values in the key, never the pointer.
+    constants = tuple((i, value) for name, i in positions.items()
+                      if type(value := flat_args[name][0]) is int and 0 < value < 2**31 and value in dimensions)
+    return replace(opt, gradient_rows=rows, gradient_grid=_GradientGrid(args, tuple(fresh), bounds, constants))
 
 
 def _normalize_activity(activity: str | None) -> str | None:
@@ -922,10 +933,12 @@ class _AutodiffKernel:
                     positions[name] = index
                     index += len(flat_args_by_name[name])
                 shadows = {positions[name] + 1 for name in gradients}.intersection(indices)
-                if shadows and driver.active.get_current_target().backend == "cuda":
+                target = driver.active.get_current_target() if shadows else None
+                if target is not None and target.backend == "cuda":
                     # Only the torch binder's direct pairs are known to start at zero.
                     zeroed = tuple(name for name, arg in zip(arg_names, args) if isinstance(arg, _ZeroedInput))
-                    opt = _gradient_options(spec.opt, grid, positions, flat_args_by_name, zeroed, shadows)
+                    opt = _gradient_options(spec.opt, grid, positions, flat_args_by_name, zeroed, shadows,
+                                            capability=int(target.arch))
                     spec = replace(spec, opt=opt)
                 # Keep shadow candidates out of immutable primal replay.
                 indices = tuple(i for i in indices if i not in shadows)
@@ -1029,8 +1042,8 @@ def autodiff(
     The kernel adds input gradients. Ordinary stores clear the corresponding
     output seeds. Floating-point atomic additions preserve those seeds.
     On CUDA, synchronize concurrent accesses to gradient buffers across
-    launches. The default pipeline can replace single-writer FP32 atomic
-    additions with ordinary updates.
+    launches. The default pipeline can replace single-writer atomic
+    additions with ordinary updates, including for prefilled gradients.
     Use ``Const(value)`` for scalar arguments and inactive pointers in reverse mode.
     Set ``strong_zero=True`` to ask Enzyme to preserve zero derivative contributions
     through undefined arithmetic. This is off by default in both modes.

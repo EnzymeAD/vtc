@@ -656,6 +656,48 @@ def test_reverse_mixed_dot_reduction(dtype, fresh_triton_cache):
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_reverse_disjoint_loop_updates(dtype, fresh_triton_cache):
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 is required")
+
+    @triton.jit
+    def copy_tiles(x, out, GAP: tl.constexpr):
+        base = tl.program_id(0) * 64 + tl.arange(0, 16)
+        for i in range(2):
+            index = base + i * 16
+            a = tl.load(x + index)
+            b = tl.load(x + index + GAP)
+            tl.store(out + index, a)
+            tl.store(out + index + 32, b)
+
+    x = torch.randn((3, 64), device="cuda", dtype=dtype)
+    out = torch.empty_like(x)
+    seed = torch.ones_like(x)
+    dx = torch.full_like(x, 7)
+    # The second site at iteration zero collides with the first at iteration one.
+    colliding = autodiff(copy_tiles)[(3,)](Duplicated(x, dx), Duplicated(out, seed.clone()), GAP=16)
+    assert colliding.asm["ttir"].count("tt.atomic_rmw") == 2
+    assert (dx.view(3, 4, 16) == dx.new_tensor([8, 9, 8, 7])[None, :, None]).all()
+
+    # Compare against atomic accumulation into the same prefilled gradient.
+    tiny = torch.finfo(dtype).tiny
+    seed.normal_()
+    seed[0, :6] = seed.new_tensor([0., -0., tiny, -tiny, tiny / 2, -tiny / 2])
+    dx.normal_()
+    dx[0, :6] = -seed[0, :6]
+    expected = dx.clone()
+    pipeline = vtc._autodiff._enzyme_pipeline("ReverseModeCombined")
+    control = autodiff(copy_tiles, pass_pipeline=pipeline)
+    atomic = control[(3,)](Duplicated(x, expected), Duplicated(out, seed.clone()), GAP=32)
+    assert atomic.asm["ttir"].count("tt.atomic_rmw") == 2
+    unique = autodiff(copy_tiles)[(3,)](Duplicated(x, dx), Duplicated(out, seed.clone()), GAP=32)
+    assert "tt.atomic_rmw" not in unique.asm["ttir"]
+    assert torch.equal(dx.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
 def test_reverse_loop_unbounded(fresh_triton_cache):
     @triton.jit
     def sine(x, out, n):
