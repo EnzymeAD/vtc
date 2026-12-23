@@ -805,6 +805,42 @@ def test_reverse_mixed_dot_reduction(dtype, fresh_triton_cache):
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
 @pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+def test_reverse_atomic_dot_reduction(fresh_triton_cache):
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 is required")
+
+    @triton.jit
+    def dot_tiles(q, k, out):
+        p = tl.program_id(0)
+        lane = tl.arange(0, 32)
+        offsets = lane[:, None] * 32 + lane[None, :]
+        acc = tl.full((32, 32), 0., tl.float32)
+        for i in range(2):
+            query = tl.load(q + i * 1024 + offsets).to(tl.bfloat16)
+            key = tl.load(k + (p * 2 + i) * 1024 + offsets).to(tl.bfloat16)
+            acc = tl.dot(query, tl.trans(key), acc)
+        tl.store(out + p * 1024 + offsets, acc)
+
+    # Two value tiles contribute to the same prefilled FP32 dQ.
+    torch.manual_seed(42)
+    q = torch.randn((2, 32, 32), device="cuda")
+    k = torch.randn((2, 2, 32, 32), device="cuda")
+    seed = torch.randn((2, 32, 32), device="cuda", dtype=torch.bfloat16)
+    before = seed.clone()
+    dq = torch.randn_like(q)
+    expected = dq.double() + (seed[:, None].double() @ k.bfloat16().double()).sum(0)
+    compiled = autodiff(dot_tiles)[(2,)](Duplicated(q, dq), Const(k), DuplicatedNoNeed.from_seed(seed))
+    ttir = compiled.asm["ttir"]
+    assert "ttg.global_scratch_alloc" not in ttir
+    assert "tt.atomic_rmw fadd" in ttir
+    assert "tensor<32x32xbf16> * tensor<32x32xbf16> -> tensor<32x32xf32>" in ttir
+    assert "tensor<32x32xf32> * tensor<32x32xf32>" not in ttir
+    torch.testing.assert_close(dq, expected.float())
+    assert torch.equal(before, seed)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_reverse_disjoint_loop_updates(dtype, fresh_triton_cache):
     if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():

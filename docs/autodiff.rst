@@ -194,9 +194,11 @@ The latter specializes on the exact grid to check which elements are written.
 For dense rows with a runtime stride it can supply the exact row width and column tile
 count. VTC also specializes on exact runtime i32 arguments matching
 multidimensional gradient shapes. These facts let the compiler reason
-about batch and sequence offsets. For a direct store, all updates to a
-gradient must write distinct elements across sites, programs, statically
-bounded loop iterations and active lanes.
+about batch and sequence offsets. For example, if a scan visits
+``min((T + 63) // 64, cap)`` tiles, a known sequence length ``T`` can
+also establish the loop bound. For a direct store, all updates to a
+gradient must write distinct elements across sites, programs, loop
+iterations and active lanes.
 
 For LayerNorm and RMSNorm, each row in a tile contributes to the same
 FP32 weight gradient. When the pointer is broadcast and the mask is
@@ -260,7 +262,9 @@ Loop tapes in reverse mode
 The default reverse pipeline can reload a tile from an immutable input
 when the pullback needs it. For example, a loop that sums squared tiles can
 read each tile again in reverse order, avoiding a copy in global scratch.
-This optimization is called replay.
+This optimization is called replay. If the loop transposed the tile or
+rounded it from FP32 to BF16, the reverse sweep repeats those operations
+in the same order.
 
 On each launch and warmup, VTC checks the CUDA storage ranges of all PyTorch
 tensor arguments, including inactive pointers, gradient buffers and seeds.
@@ -374,8 +378,16 @@ FP32. The rewrite also handles a pair of dots, an FP32 gate and a
 directly following lane sum. For a matched intermediate expression such
 as ``dot(dO, V.T) + dZ``, the dot takes low-precision inputs and the
 addition uses the FP32 result directly. A diagonal dot that initializes
-a reduction also adds any existing gradient in FP32. External buffer
-types stay the same.
+a reduction also adds any existing gradient in FP32.
+
+With the CUDA gradient information described above, the pass also
+matches dot contributions to relaxed atomic adds before checking for
+single writers. For an FP32 destination, one or two matched dots can
+feed the update directly in FP32. For an FP16 or BF16 destination,
+the final conversion stays in place. In a recurrent scan, two products
+such as ``state @ V.T`` and ``scale * (K.T @ state)`` can use a rounded
+copy of the same state for both dots. The loop still carries the state
+in FP32. External buffer types stay the same.
 
 This changes rounding. A genuinely FP32 operand rounded to FP16 can
 underflow or overflow. A matching forward loop inside the combined kernel

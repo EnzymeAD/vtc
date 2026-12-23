@@ -10,8 +10,9 @@ CUDA PyTorch storage. Shared inputs keep their saved values by default.
 For shared FP32 gradients such as LayerNorm and RMSNorm weights, reverse AD
 also sums contributions along a broadcast axis before the atomic add by
 default. Other programs can still update the same feature.
-Matched FP16 and BF16 dot reductions use low-precision operands and FP32
-accumulation. Check the [precision and rounding limits](docs/autodiff.rst#per-kernel-optimization-options).
+Matched dot reductions, including contributions to gradient atomic adds,
+use FP16 or BF16 operands and FP32 dot accumulation. The gradient buffer
+keeps its original type. Check the [precision and rounding limits](docs/autodiff.rst#per-kernel-optimization-options).
 Set `fast_math=True` to treat a shared row softmax maximum as constant during AD.
 Use `vtc.DuplicatedNoNeed(output, seed)` for a disjoint, write-only output
 when you need only the gradients. Use `vtc.Duplicated(output, seed)` to keep
@@ -34,7 +35,7 @@ default in both modes.
 VTC requires the Triton-enabled `enzyme-ad` wheel pinned in
 [`pyproject.toml`](pyproject.toml). To build it, activate your Python
 environment and run these commands from the VTC checkout. Git, Bazel and
-the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/94d5057766d8bbbbca10dfa48dbadcd3a65fa196/README.md#building-from-source)
+the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/bc273018404d4c79ce13af97c5477a73da9c1dd7/README.md#building-from-source)
 must already be installed.
 
 ```sh
@@ -56,7 +57,7 @@ If you have the matching compiler wheel, skip the build and run
 ### Build the compiler from Git
 
 The [installer](scripts/install_enzyme.py) shallow-clones
-[`vim/triton-ad-wheel` at `94d505776`](https://github.com/EnzymeAD/Enzyme-JAX/commit/94d5057766d8bbbbca10dfa48dbadcd3a65fa196),
+[`vim/triton-ad-wheel` at `bc2730184`](https://github.com/EnzymeAD/Enzyme-JAX/commit/bc273018404d4c79ce13af97c5477a73da9c1dd7),
 which pins Enzyme [`241a827bb`](https://github.com/EnzymeAD/Enzyme/commit/241a827bbdf7db965c9eaf5d6adb2ebfb10f8806).
 It builds `//:wheel` for the running Python and installs the wheel into
 that same environment. The checkout is cached under `$XDG_CACHE_HOME/vtc`

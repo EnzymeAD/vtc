@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vtc"
-version = "0.1.0.dev18"
+version = "0.1.0.dev19"
 description = "Automatic differentiation for Triton kernels with EnzymeMLIR"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,8 +12,8 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
     "triton>=3.9,<3.10",
-    # Enzyme-JAX vim/triton-ad-wheel at 94d505776, built with Bazel.
-    "enzyme-ad==0.0.10+vtc.31701880f.241a827bb",
+    # Enzyme-JAX vim/triton-ad-wheel at bc2730184, built with Bazel.
+    "enzyme-ad==0.0.10+vtc.d8e09881c.241a827bb",
 ]
 
 [project.optional-dependencies]
