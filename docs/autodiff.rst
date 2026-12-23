@@ -176,9 +176,18 @@ supplies upper bounds on all three program axes. For dense rows with a
 runtime stride it can instead supply the exact row width and column tile
 count. VTC also specializes on exact runtime i32 arguments matching
 multidimensional gradient shapes. These facts let the compiler reason
-about batch and sequence offsets. All updates to a gradient must write
-distinct elements across sites, programs, statically bounded loop
-iterations and active lanes. Shared or unproven writes stay atomic.
+about batch and sequence offsets. For a direct store, all updates to a
+gradient must write distinct elements across sites, programs, statically
+bounded loop iterations and active lanes.
+
+In a causal loop, several programs can contribute to one FP16 or BF16
+gradient tile. When the compiler proves a triangular access pattern, it
+can give each tile to one program. That program recomputes the contributions,
+accumulates them locally and writes the result once in the same launch.
+This changes the summation order. All loads needed for recomputation must
+be safe to repeat. For example, a seed that another program clears blocks
+the rewrite. Use ``DuplicatedNoNeed.from_seed`` for a write-only output
+when you want to preserve its seed. Unproven shared updates stay atomic.
 
 For the wrapper's fresh, zeroed FP16, BF16 and FP32 gradients, one writer
 can store the contribution directly. Raw ``vtc.autodiff`` preserves existing
@@ -330,7 +339,11 @@ kernel. It follows an FP16 or BF16 loop accumulator to its own yield.
 For a matched update such as ``acc = alpha * acc + beta * dot(A, B)``,
 the dot uses low-precision inputs and the scales and running sum use
 FP32. The rewrite also handles a pair of dots, an FP32 gate and a
-directly following lane sum. It preserves the external buffer types.
+directly following lane sum. For a matched intermediate expression such
+as ``dot(dO, V.T) + dZ``, the dot takes low-precision inputs and the
+addition uses the FP32 result directly. A diagonal dot that initializes
+a reduction also adds any existing gradient in FP32. External buffer
+types stay the same.
 
 This changes rounding. A genuinely FP32 operand rounded to FP16 can
 underflow or overflow. A matching forward loop inside the combined kernel
