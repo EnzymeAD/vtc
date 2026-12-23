@@ -348,7 +348,7 @@ def test_gradient_grid_facts():
                          ("enzyme_dup", "enzyme_const", "enzyme_dup"))
     assert post == ("enzyme-triton-opt{function=rev gradient-args=1,4 gradient-grid=4,2,1 "
                     "zeroed-args=1 fp32-atomic-ftz=true cuda-atomic-add=true "
-                    "width-args=2 row-width=48 column-tiles=2}")
+                    "width-args=2 row-width=48 column-tiles=2 tensor-core-reduce=true}")
     raw = infer((3, 2), zeroed=(), disjoint={1, 4})
     assert raw.gradient_grid == ad._GradientGrid((1, 4), (), (4, 2, 1))
     assert raw == infer((4, 2, 1), zeroed=(), disjoint={1, 4})

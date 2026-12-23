@@ -120,7 +120,7 @@ def test_reverse_optimization_options(monkeypatch):
     def kernel(X, BLOCK: tl.constexpr, scale, K, V, O):
         pass
 
-    diff = autodiff(kernel, readonly_args=("K", "V"), allow_fp16_dot=True, fast_math=True)
+    diff = autodiff(kernel, readonly_args=("K", "V"), fast_math=True)
     activities = ("enzyme_dupnoneed", "enzyme_const", "enzyme_const", "enzyme_const", "enzyme_dup", "enzyme_dup")
     spec = _DiffSpec(diff._mode, tuple(kernel.arg_names), activities, ("X", "scale", "K", "V", "O"),
                      "test-version", None, False, opt=diff._opt)
@@ -130,7 +130,7 @@ def test_reverse_optimization_options(monkeypatch):
     assert spec.pipeline("revdiffespecialized", signature, runtime) == (
         "enzyme-triton-opt{detach-softmax-shift=true},enzyme-wrap{...},canonicalize,"
         "remove-unnecessary-enzyme-ops,canonicalize,"
-        "enzyme-triton-opt{function=revdiffespecialized readonly-args=3,4 allow-fp16-dot=true},"
+        "enzyme-triton-opt{function=revdiffespecialized readonly-args=3,4 tensor-core-reduce=true},"
         "lower-enzyme-triton,canonicalize")
     inferred = replace(spec, opt=replace(spec.opt, noalias_args=(0,)))
     pre, post = inferred.pipeline("revdiffespecialized", signature, runtime).split("enzyme-wrap{...}")
@@ -138,13 +138,13 @@ def test_reverse_optimization_options(monkeypatch):
     assert post == (
         ",canonicalize,remove-unnecessary-enzyme-ops,canonicalize,"
         "enzyme-triton-opt{function=revdiffespecialized readonly-args=3,4 "
-        "noalias-args=0 allow-fp16-dot=true},lower-enzyme-triton,canonicalize")
+        "noalias-args=0 tensor-core-reduce=true},lower-enzyme-triton,canonicalize")
     assert _pipeline_cache_key(spec) != _pipeline_cache_key(inferred)
     for name in ("BLOCK", "scale"):
         with pytest.raises(TypeError, match="runtime pointer"):
             replace(spec, opt=autodiff(kernel, readonly_args=name)._opt).pipeline("rev", signature, runtime)
     for opt in (_TritonOpt(), replace(spec.opt, readonly_args=()),
-                replace(spec.opt, allow_fp16_dot=False), replace(spec.opt, fast_math=False)):
+                replace(spec.opt, fast_math=False)):
         assert _pipeline_cache_key(spec) != _pipeline_cache_key(replace(spec, opt=opt))
 
     optimized = []
@@ -173,9 +173,9 @@ def test_forward_optimization_options():
     with pytest.raises(ValueError, match="Unknown Triton kernel argument"):
         autodiff(kernel, readonly_args="missing")
     with pytest.raises(ValueError, match="pass_pipeline replaces"):
-        autodiff(kernel, pass_pipeline="enzyme-wrap{...}", allow_fp16_dot=True)
-    with pytest.raises(TypeError, match="booleans"):
-        autodiff(kernel, allow_fp16_dot="false")
+        autodiff(kernel, pass_pipeline="enzyme-wrap{...}", fast_math=True)
+    with pytest.raises(TypeError, match="fast_math must be a boolean"):
+        autodiff(kernel, fast_math="false")
 
 
 def test_concurrent_pipelines_isolate_alias_specializations(monkeypatch):
@@ -287,7 +287,8 @@ def test_reverse_autodiff_module_and_launcher_signature(output_activity):
         return s.pipeline("revdiffekernel", ("*fp32", "fp32", "*fp32"), s.arg_activities[:3])
 
     assert pipeline(spec) == ("enzyme-triton-opt,enzyme-wrap{...},canonicalize,remove-unnecessary-enzyme-ops,"
-                              "canonicalize,enzyme-triton-opt,lower-enzyme-triton,canonicalize")
+                              "canonicalize,enzyme-triton-opt{function=revdiffekernel "
+                              "tensor-core-reduce=true},lower-enzyme-triton,canonicalize")
     assert pipeline(forward) == "enzyme-triton-opt,enzyme-wrap{...},canonicalize,enzyme-triton-opt"
     assert pipeline(replace(spec, pass_pipeline="enzyme-wrap{...}")) == "enzyme-wrap{...}"
     assert _pipeline_cache_key(spec) != _pipeline_cache_key(forward)
@@ -620,6 +621,38 @@ def test_reverse_auto_replay_specializes_on_aliases(static, fresh_triton_cache):
     assert run(autodiff(sum_squares, pass_pipeline=control)).metadata.global_scratch_size == 4 * 64 * 4
     explicit = run(autodiff(sum_squares, readonly_args="x"))
     assert explicit.metadata.global_scratch_size == 0
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_reverse_mixed_dot_reduction(dtype, fresh_triton_cache):
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("Requires SM80 or later")
+
+    @triton.jit
+    def dot_loop(q, k, out):
+        lane = tl.arange(0, 32)
+        offset = lane[:, None] * 32 + lane[None, :]
+        query = tl.load(q + offset)
+        acc = tl.full((32, 32), 0.0, tl.float32)
+        for i in range(4):
+            key = tl.load(k + i * 1024 + offset)
+            acc = tl.dot(query, tl.trans(key), acc, allow_tf32=False)
+        tl.store(out + offset, acc)
+
+    q = torch.randn((32, 32), device="cuda", dtype=dtype)
+    k = torch.randn((4, 32, 32), device="cuda", dtype=dtype)
+    out = torch.empty_like(q, dtype=torch.float32)
+    seed = torch.randn_like(out)
+    dq = torch.zeros_like(q)
+    compiled = autodiff(dot_loop)[(1,)](Duplicated(q, dq), Const(k), Duplicated(out, seed.clone()))
+    ttir = compiled.asm["ttir"]
+    low = "bf16" if dtype == torch.bfloat16 else "f16"
+    assert ttir.count(f"tensor<32x32x{low}> * tensor<32x32x{low}> -> tensor<32x32xf32>") == 2
+    assert all(f"x{low}>" not in line for line in ttir.splitlines() if "scf.for" in line)
+    expected = seed.to(dtype).double() @ k.double().sum(0)
+    torch.testing.assert_close(dq, expected.to(dtype), atol=0.002, rtol=0.01)
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

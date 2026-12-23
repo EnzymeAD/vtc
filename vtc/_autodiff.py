@@ -38,9 +38,6 @@ def _enzyme_pipeline(mode: str, *, fast_math: bool = False, post_ad: str = _OPT)
     return ",".join(passes)
 
 
-_DEFAULT_PIPELINES = {mode: _enzyme_pipeline(mode) for mode in (_FORWARD_MODE, _REVERSE_MODE)}
-
-
 @dataclass(frozen=True)
 class Duplicated:
     val: Any
@@ -92,21 +89,12 @@ class _GradientGrid:
 class _TritonOpt:
     fast_math: bool = False
     readonly_args: tuple[str, ...] = ()
-    allow_fp16_dot: bool = False
     noalias_args: tuple[int, ...] = ()
     gradient_rows: _GradientRows | None = None
     gradient_grid: _GradientGrid | None = None
 
-    @property
-    def has_post_ad_options(self) -> bool:
-        return bool(self.readonly_args or self.allow_fp16_dot or self.noalias_args
-                    or self.gradient_rows or self.gradient_grid)
-
     def post_ad(self, diff_name: str, runtime_names: Sequence[str], signature: Sequence[str],
                 activities: Sequence[str]) -> str:
-        if not self.has_post_ad_options:
-            return _OPT
-
         # The derivative interleaves primal and shadow arguments. Triton drops
         # constexprs, including scalars specialized at launch.
         pointers = {}
@@ -144,8 +132,7 @@ class _TritonOpt:
             if widths:
                 options.append(f"width-args={','.join(widths)}")
             options.extend((f"row-width={rows.width}", f"column-tiles={rows.tiles}"))
-        if self.allow_fp16_dot:
-            options.append("allow-fp16-dot=true")
+        options.append("tensor-core-reduce=true")
         return f"{_OPT}{{{' '.join(options)}}}"
 
 
@@ -180,9 +167,9 @@ class _DiffSpec:
     def pipeline(self, diff_name: str, signature: Sequence[str], activities: Sequence[str]) -> str:
         if self.pass_pipeline is not None:
             return self.pass_pipeline
-        if self.opt == _TritonOpt():
-            return _DEFAULT_PIPELINES[self.mode]
-        post_ad = self.opt.post_ad(diff_name, self.runtime_arg_names, signature, activities)
+        post_ad = _OPT
+        if self.mode == _REVERSE_MODE:
+            post_ad = self.opt.post_ad(diff_name, self.runtime_arg_names, signature, activities)
         return _enzyme_pipeline(self.mode, fast_math=self.opt.fast_math, post_ad=post_ad)
 
 
@@ -775,8 +762,8 @@ class _AutodiffKernel:
                 raise ValueError(f"pass_pipeline must contain exactly one {_WRAP}")
             if opt != _TritonOpt():
                 raise ValueError("pass_pipeline replaces the default pipeline and cannot take EnzymeTritonOpt options")
-        if mode != _REVERSE_MODE and opt.has_post_ad_options:
-            raise ValueError("readonly_args and allow_fp16_dot require reverse mode")
+        if mode != _REVERSE_MODE and opt.readonly_args:
+            raise ValueError("readonly_args require reverse mode")
         for name in opt.readonly_args:
             if name not in kernel.arg_names:
                 raise ValueError(f"Unknown Triton kernel argument {name!r} for EnzymeTritonOpt")
@@ -1005,7 +992,6 @@ class _ForwardOptions(TypedDict, total=False):
 
 class _DiffOptions(_ForwardOptions, total=False):
     readonly_args: Sequence[str]
-    allow_fp16_dot: bool
 
 
 _KernelDecorator = Callable[[JITFunction[Any]], _AutodiffKernel]
@@ -1030,7 +1016,6 @@ def autodiff(
     strong_zero: bool = False,
     fast_math: bool = False,
     readonly_args: Sequence[str] = (),
-    allow_fp16_dot: bool = False,
 ) -> _AutodiffKernel | _KernelDecorator:
     """Differentiate a kernel. The default mode is ``ReverseModeCombined``.
 
@@ -1055,9 +1040,9 @@ def autodiff(
     Reverse mode automatically reloads eligible read-only tiles from disjoint
     CUDA PyTorch tensors.
     ``readonly_args`` independently promises that named inputs stay immutable.
-    ``allow_fp16_dot=True`` permits rounding selected dot inputs to FP16.
-    These options preserve the default passes. Both numerical options can
-    change gradients and require validation for the kernel's input range.
+    Matched FP16/BF16 dot reductions use low-precision operands and an
+    FP32 accumulator. Rounding an FP32 operand can underflow or overflow.
+    Check gradients for the kernel's input and cotangent ranges.
     To replace this sequence, pass an Enzyme-JAX MLIR pipeline
     string with ``enzyme-wrap{...}`` at the point where AD should run. Triton
     fills in the entry, mode and argument activities for each specialization.
@@ -1065,11 +1050,11 @@ def autodiff(
 
     if not isinstance(strong_zero, bool):
         raise TypeError("strong_zero must be a boolean")
-    if not isinstance(allow_fp16_dot, bool) or not isinstance(fast_math, bool):
-        raise TypeError("allow_fp16_dot and fast_math must be booleans")
+    if not isinstance(fast_math, bool):
+        raise TypeError("fast_math must be a boolean")
 
     names = (readonly_args,) if isinstance(readonly_args, str) else tuple(dict.fromkeys(readonly_args))
-    opt = _TritonOpt(fast_math, names, allow_fp16_dot)
+    opt = _TritonOpt(fast_math, names)
 
     def decorator(fn: JITFunction[Any]) -> _AutodiffKernel:
         return _AutodiffKernel(
