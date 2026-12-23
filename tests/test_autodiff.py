@@ -527,6 +527,26 @@ def test_reverse_duplicated_no_need_masked_output(fresh_triton_cache):
             reverse[(1,)](DuplicatedNoNeed(alias.view_as(y), seed), *args[1:])
 
 
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+def test_reverse_borrowed_seed(fresh_triton_cache):
+    @triton.jit
+    def square(x, y):
+        offsets = tl.arange(0, 64)
+        value = tl.load(x + offsets)
+        tl.store(y + offsets, value * value)
+
+    x = torch.arange(64, device="cuda", dtype=torch.float32)
+    reverse = autodiff(square)
+    for seed in (torch.ones_like(x), x, torch.ones(65, device="cuda")[1:], torch.ones_like(x)[0].expand_as(x)):
+        dx = torch.zeros_like(x)
+        saved = seed.clone()
+        compiled = reverse[(1,)](Duplicated(x, dx), DuplicatedNoNeed.from_seed(seed))
+        assert compiled.metadata.vtc_unused_outputs == ["y"]
+        assert compiled.metadata.vtc_readonly_seeds == ["y"]
+        torch.testing.assert_close(seed, saved)
+        torch.testing.assert_close(dx, 2 * x * saved)
+
+
 @pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
 def test_reverse_duplicated_no_need_detects_readback(fresh_triton_cache):
     from triton.backends.compiler import GPUTarget

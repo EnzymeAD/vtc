@@ -48,6 +48,16 @@ class Duplicated:
 class DuplicatedNoNeed(Duplicated):
     """Active, disjoint write-only output whose primal result is unused in reverse mode."""
 
+    @staticmethod
+    def from_seed(seed: Any) -> "DuplicatedNoNeed":
+        """Omit a write-only output and preserve its incoming PyTorch cotangent.
+
+        The seed also supplies shape and dtype for binding. A private copy is
+        used if VTC cannot safely borrow the caller's buffer.
+        """
+        seed = seed.resolve_neg().contiguous()
+        return _InferredOutput(seed, seed, borrow_seed=True)
+
 
 @dataclass(frozen=True)
 class _ZeroedInput(Duplicated):
@@ -943,7 +953,9 @@ class _AutodiffKernel:
                 # Keep shadow candidates out of immutable primal replay.
                 indices = tuple(i for i in indices if i not in shadows)
             if default_reverse:
-                replay = tuple(i for i in indices if i not in outputs and i not in seeds)
+                # A split reduction can reread a disjoint seed in other
+                # programs. Enzyme still rejects any visible seed clear.
+                replay = tuple(i for i in indices if i not in outputs)
                 if replay:
                     spec = replace(spec, opt=replace(spec.opt, noalias_args=replay))
 
@@ -1037,6 +1049,8 @@ def autodiff(
     In reverse mode, use ``Duplicated(primal, gradient)`` for each active pointer.
     Use ``DuplicatedNoNeed(output, seed)`` for a disjoint write-only output
     if you only need its gradient. The compiler omits its primal stores.
+    Use ``DuplicatedNoNeed.from_seed(seed)`` to preserve a CUDA PyTorch
+    cotangent and let VTC supply the unused output placeholder.
     Initialize input gradients to zero unless you want to add to existing gradients.
     Set output gradients to the required seeds before each launch.
     The kernel adds input gradients. Ordinary stores clear the corresponding

@@ -146,6 +146,14 @@ Attempts to omit a buffer still used by a load, an atomic or an unsupported
 address calculation fail. Use ``Duplicated`` when a kernel requires that
 storage or the caller needs the primal result.
 
+For a raw reverse launch with a CUDA PyTorch cotangent, pass
+``vtc.DuplicatedNoNeed.from_seed(doutput)`` to preserve the seed and omit
+the primal output. VTC uses the seed's shape and dtype for binding and
+provides a disjoint placeholder. The derivative must leave the placeholder
+unused. VTC can borrow a disjoint, aligned, read-only seed. Otherwise it
+uses a private copy. A seed must still be independent of any gradient
+buffer that the caller explicitly asks the kernel to update.
+
 For a PyTorch launcher, ``vtc.torch.autograd`` automatically tries this
 activity for direct ``Duplicated(outputs[i], doutputs[i])`` pairs in a VTC
 reverse rule. If every output qualifies it avoids allocating full primal
@@ -185,8 +193,9 @@ explicit pass pipeline without gradient specialization.
 
 To keep seed consumption in the generated kernel while omitting the
 primal output, bind ``DuplicatedNoNeed(outputs[i], doutputs[i])``
-explicitly. The PyTorch wrapper supplies a private seed. Direct
-``vtc.autodiff`` launches retain their ordinary seed-clearing semantics.
+explicitly. The PyTorch wrapper supplies a private seed. Direct launches
+with ``Duplicated`` or the two-argument ``DuplicatedNoNeed`` constructor
+retain their ordinary seed-clearing semantics.
 
 Reverse mode differentiates the TTIR entry function directly.
 It does not need ``tensor_shape``. The argument remains available for forward mode.

@@ -12,7 +12,8 @@ accumulation. Check the [precision and rounding limits](docs/autodiff.rst#per-ke
 Set `fast_math=True` to treat a shared row softmax maximum as constant during AD.
 Use `vtc.DuplicatedNoNeed(output, seed)` for a disjoint, write-only output
 when you need only the gradients. Use `vtc.Duplicated(output, seed)` to keep
-the primal result.
+the primal result. With a CUDA PyTorch cotangent, pass
+`vtc.DuplicatedNoNeed.from_seed(seed)` to omit the output and preserve the seed.
 For masked operations with invalid values on inactive lanes, enable strong
 zero with `vtc.autodiff(kernel, strong_zero=True)`. This option is off by
 default in both modes.
