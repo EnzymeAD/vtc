@@ -548,14 +548,18 @@ def test_reverse_borrowed_seed(fresh_triton_cache):
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
-def test_reverse_triangular_reduction(fresh_triton_cache):
+@pytest.mark.parametrize("folded", [False, True])
+def test_reverse_triangular_reduction(fresh_triton_cache, folded):
     @triton.jit
-    def prefix(x, y):
+    def prefix(x, y, FOLDED: tl.constexpr):
         p = tl.program_id(0)
         lane = tl.arange(0, 16)
         acc = tl.full((16,), 0., tl.float32)
-        for j in range(0, p + 1):
+        end = p if FOLDED else p + 1
+        for j in range(0, end):
             acc += tl.load(x + j * 16 + lane)
+        if FOLDED:
+            acc += tl.load(x + p * 16 + lane)
         tl.store(y + p * 16 + lane, acc)
 
     x = torch.rand(128, device="cuda", dtype=torch.float16)
@@ -566,7 +570,7 @@ def test_reverse_triangular_reduction(fresh_triton_cache):
         dx = torch.ones_like(x)
         seed = dy.clone()
         output = DuplicatedNoNeed.from_seed(seed) if borrow else Duplicated(torch.empty_like(seed), seed)
-        compiled = reverse[(8,)](Duplicated(x, dx), output)
+        compiled = reverse[(8,)](Duplicated(x, dx), output, FOLDED=folded)
         # A consumed seed cannot be read again by another program.
         assert ("tt.atomic_rmw" in compiled.asm["ttir"]) == (not borrow)
         assert ("tt.get_num_programs" in compiled.asm["ttir"]) == borrow
