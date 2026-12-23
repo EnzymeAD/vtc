@@ -23,7 +23,8 @@ the primal result. With a CUDA PyTorch cotangent, pass
 `vtc.DuplicatedNoNeed.from_seed(seed)` to omit the output and preserve the seed.
 If you initialize dQ, dK and dV to zero before every launch, use
 `vtc.autodiff(kernel, zeroed_grad_args=("q", "k", "v"))` with the kernel's
-input names. A proven single writer can then skip reading the old gradient.
+input names. When one program owns a gradient tile, the first write can
+skip loading the old gradient. Later loops still add to that tile.
 To pass `torch.empty_like` buffers for fresh gradients, use
 `vtc.autodiff(kernel, overwrite_grad_args=("q", "k", "v"))`. VTC skips
 initialization for every buffer the kernel fully overwrites, and zeroes
@@ -38,7 +39,7 @@ default in both modes.
 VTC requires the Triton-enabled `enzyme-ad` wheel pinned in
 [`pyproject.toml`](pyproject.toml). To build it, activate your Python
 environment and run these commands from the VTC checkout. Git, Bazel and
-the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/870d013aadc6762d23c8ca20e138d01430192e02/README.md#building-from-source)
+the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/3a13f6ea2870c518c3f48391ce002627344f4da3/README.md#building-from-source)
 must already be installed.
 
 ```sh
@@ -60,7 +61,7 @@ If you have the matching compiler wheel, skip the build and run
 ### Build the compiler from Git
 
 The [installer](scripts/install_enzyme.py) shallow-clones
-[`vim/triton-ad-wheel` at `870d013aa`](https://github.com/EnzymeAD/Enzyme-JAX/commit/870d013aadc6762d23c8ca20e138d01430192e02),
+[`vim/triton-ad-wheel` at `3a13f6ea2`](https://github.com/EnzymeAD/Enzyme-JAX/commit/3a13f6ea2870c518c3f48391ce002627344f4da3),
 which pins Enzyme [`241a827bb`](https://github.com/EnzymeAD/Enzyme/commit/241a827bbdf7db965c9eaf5d6adb2ebfb10f8806).
 It builds `//:wheel` for the running Python and installs the wheel into
 that same environment. The checkout is cached under `$XDG_CACHE_HOME/vtc`

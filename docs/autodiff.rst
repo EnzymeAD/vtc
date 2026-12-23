@@ -196,9 +196,16 @@ count. VTC also specializes on exact runtime i32 arguments matching
 multidimensional gradient shapes. These facts let the compiler reason
 about batch and sequence offsets. For example, if a scan visits
 ``min((T + 63) // 64, cap)`` tiles, a known sequence length ``T`` can
-also establish the loop bound. For a direct store, all updates to a
-gradient must write distinct elements across sites, programs, loop
-iterations and active lanes.
+also establish the loop bound.
+
+Two successive top-level loops can update the same gradient tile without
+atomics when one program owns every overlapping address. Within each loop,
+the compiler checks that distinct sites, iterations and active lanes write
+distinct elements. It inserts a program barrier before the later loop so
+the lanes can safely read each other's stores. For a zeroed gradient, the
+first write can skip the load. The later loop reads the partial gradient
+and adds its contribution. For a prefilled gradient, both loops add to
+the existing values.
 
 For LayerNorm and RMSNorm, each row in a tile contributes to the same
 FP32 weight gradient. When the pointer is broadcast and the mask is
@@ -353,9 +360,10 @@ by ``TensorCoreReduce``.
 
 With a known launch grid and disjoint CUDA gradient buffers, VTC also
 enables ``RemoveTritonAtomics`` by default after reverse AD. It replaces
-single-writer atomics with ordinary updates and combines shared FP32
-updates along a broadcast pointer axis. Neither requires ``fast_math``
-or a zero-initialized gradient.
+atomic additions with ordinary updates for elements owned by one program,
+including updates in successive loops. It also combines shared FP32
+updates along a broadcast pointer axis. These rewrites work with
+``fast_math=False`` and with prefilled gradients.
 
 Transform schedules can use the same patterns in a single
 ``transform.apply_patterns`` block. For example, given a handle to the
@@ -426,8 +434,8 @@ To also preserve the original row accumulation order, omit
 * ``zeroed_grad_args`` promises that the gradient buffers of the named
   ``Duplicated`` inputs contain positive zero before every reverse launch.
   Use the primal argument names. In the example these identify dQ, dK
-  and dV at positions 1, 3 and 5. VTC can skip loading the old value for
-  a disjoint gradient with one proven writer. Keep the zero initialization
+  and dV at positions 1, 3 and 5. VTC can skip loading the old value on
+  the first proven exclusive write. Keep the zero initialization
   because shared updates can still use atomics and masks can leave elements
   unwritten. This option neither allocates nor clears memory. It is independent
   of ``readonly_args``, which describes the primal.

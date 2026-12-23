@@ -1091,8 +1091,9 @@ def autodiff(
     The kernel adds input gradients. Ordinary stores clear the corresponding
     output seeds. Floating-point atomic additions preserve those seeds.
     On CUDA, synchronize concurrent accesses to gradient buffers across
-    launches. The default pipeline can replace single-writer atomic
-    additions with ordinary updates, including for prefilled gradients.
+    launches. When one program owns a gradient tile, the default pipeline
+    can replace atomic additions with ordinary updates, including across
+    successive loops and for prefilled gradients.
     Use ``Const(value)`` for scalar arguments and inactive pointers in reverse mode.
     Set ``strong_zero=True`` to ask Enzyme to preserve zero derivative contributions
     through undefined arithmetic. This is off by default in both modes.
@@ -1105,8 +1106,8 @@ def autodiff(
     CUDA PyTorch tensors.
     ``readonly_args`` independently promises that named inputs stay immutable.
     ``zeroed_grad_args`` promises that the named Duplicated inputs' gradient
-    buffers start at positive zero on every launch. A proven single writer
-    can then store directly. The caller still initializes the buffers.
+    buffers start at positive zero on every launch. The first exclusive
+    write can skip the load. The caller still initializes the buffers.
     ``overwrite_grad_args`` requests fresh gradients in disjoint CUDA PyTorch
     buffers. You can pass empty storage. VTC clears each buffer unless the
     compiler proves the kernel overwrites all its elements without reading it.
