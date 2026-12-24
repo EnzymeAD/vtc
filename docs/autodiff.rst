@@ -348,6 +348,14 @@ including the second reduction in a broadcast pullback. VTC passes any
 disjoint argument positions to the post-AD ``enzyme-triton-opt`` invocation
 as ``noalias-args``.
 
+Before differentiation, ``CanonicalizePointerInduction`` rewrites
+``p += stride`` into an address computed from ``base + i * stride``.
+It matches tensor pointers with a constant scalar stride in a zero-based
+loop with a signed 32-bit counter and a step of one. The final pointer
+must be unused. The reverse loop can then reconstruct addresses without
+saving the pointers at every iteration. Numerical recurrences still
+carry their state.
+
 Both pipelines also run ``ReduceLoopRows`` by default. If a loop accumulates
 an FP32 matrix only to compute ``tl.sum(acc, axis=1)`` at the end, each
 iteration can add ``tl.sum(tile, axis=1)`` to an FP32 vector. This keeps
