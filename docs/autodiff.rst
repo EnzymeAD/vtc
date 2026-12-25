@@ -455,11 +455,15 @@ To also preserve the original row accumulation order, omit
   64-element gradient. VTC then clears the buffer before the launch
   so the remaining five elements are zero. A shared atomic update also
   requires a clear. Do not list the same input in both gradient options.
-* ``fast_math`` defaults to ``False``. Enabling it detaches the common
-  maximum of a matched normalized row of exponentials before AD. Use
-  this for finite logits. It can change derivative rounding. This is the
-  only optimization controlled by this option. It works with both
-  ``fwddiff`` and ``autodiff``. VTC also removes the marker after forward AD.
+* ``fast_math`` defaults to ``False``. It lets ``fwddiff`` and ``autodiff``
+  treat the stabilizing maximum as constant when a softmax or log-softmax
+  normalizes over the same axis. Use it for finite logits. For a matched
+  FP32 log-softmax, reverse mode computes ``dy - exp(y) * sum(dy)``
+  from the normalized log probabilities ``y``. A matching ``exp2`` and
+  ``log2`` pair uses ``exp2(y)``. In a loop this can save recomputation
+  at the cost of storing a full tile per normalization. Both rewrites can
+  change derivative rounding. Separate uses of the unnormalized weights
+  prevent the match.
 
 Each configuration has a separate compilation cache entry.
 

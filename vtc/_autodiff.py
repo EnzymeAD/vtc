@@ -1101,7 +1101,9 @@ def autodiff(
     Within Enzyme-JAX, enzyme-triton-opt runs before and after differentiation.
     It can move FP32 row sums into short loops that allow reassociation.
     This can change rounding independently of ``fast_math``.
-    Use ``fast_math=True`` to detach a finite row's softmax shift.
+    Use ``fast_math=True`` for finite softmax or log-softmax inputs to
+    detach a shared maximum and differentiate matched FP32 log-softmax
+    from its normalized result. This can change derivative rounding.
     Reverse mode automatically reloads eligible read-only tiles from disjoint
     CUDA PyTorch tensors.
     ``readonly_args`` independently promises that named inputs stay immutable.

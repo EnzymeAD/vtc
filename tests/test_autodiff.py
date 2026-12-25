@@ -479,6 +479,35 @@ def test_optimized_softmax_compile(mode, fast_math, fresh_triton_cache):
     assert "enzyme." not in ttir
 
 
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("fast_math", [False, True])
+def test_log_softmax(fast_math, fresh_triton_cache):
+    @triton.jit
+    def log_softmax(x, y):
+        i = tl.arange(0, 32)
+        value = tl.load(x + i)
+        z = value - tl.max(value, 0)
+        tl.store(y + i, z - tl.log(tl.sum(tl.exp(z), 0)))
+
+    x = torch.linspace(-3, 3, 32, device="cuda")
+    seed = torch.linspace(0, 1, 32, device="cuda")
+    y, dy, dx = torch.empty_like(x), torch.empty_like(x), torch.zeros_like(x)
+    fwd = fwddiff(log_softmax, fast_math=fast_math)
+    jvp = fwd[(1,)](Duplicated(x, seed), Duplicated(y, dy))
+    p = x.softmax(0)
+    torch.testing.assert_close(y, x.log_softmax(0))
+    torch.testing.assert_close(dy, seed - (seed * p).sum())
+
+    rev = autodiff(log_softmax, fast_math=fast_math)
+    vjp = rev[(1,)](Duplicated(x, dx), DuplicatedNoNeed(y, seed.clone()))
+    torch.testing.assert_close(dx, seed - p * seed.sum())
+    for binary in (jvp, vjp):
+        ttir = binary.asm["ttir"]
+        assert ttir.count('"tt.reduce"') == (3 if fast_math else 5)
+        assert "enzymexla_tt_ext" not in ttir
+
+
 @pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
 def test_reverse_autodiff_reuses_softmax_division(fresh_triton_cache):
     from triton.backends.compiler import GPUTarget

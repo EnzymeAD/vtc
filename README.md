@@ -16,7 +16,9 @@ default. Other programs can still update the same feature.
 Matched dot reductions, including contributions to gradient atomic adds,
 use FP16 or BF16 operands and FP32 dot accumulation. The gradient buffer
 keeps its original type. Check the [precision and rounding limits](docs/autodiff.rst#per-kernel-optimization-options).
-Set `fast_math=True` to treat a shared row softmax maximum as constant during AD.
+Set `fast_math=True` to treat a shared softmax or log-softmax maximum as
+constant during AD. For FP32 log-softmax the derivative then uses the
+normalized log probabilities directly.
 Use `vtc.DuplicatedNoNeed(output, seed)` for a disjoint, write-only output
 when you need only the gradients. Use `vtc.Duplicated(output, seed)` to keep
 the primal result. With a CUDA PyTorch cotangent, pass
@@ -39,7 +41,7 @@ default in both modes.
 VTC requires the Triton-enabled `enzyme-ad` wheel pinned in
 [`pyproject.toml`](pyproject.toml). To build it, activate your Python
 environment and run these commands from the VTC checkout. Git, Bazel and
-the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/1207c586d361aa8c85543afd8d417730acf54def/README.md#building-from-source)
+the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/403e3c833da636cce8ce21b4bb5ea40d3b074a33/README.md#building-from-source)
 must already be installed.
 
 ```sh
@@ -61,7 +63,7 @@ If you have the matching compiler wheel, skip the build and run
 ### Build the compiler from Git
 
 The [installer](scripts/install_enzyme.py) shallow-clones
-[`vim/triton-ad-wheel` at `1207c586d`](https://github.com/EnzymeAD/Enzyme-JAX/commit/1207c586d361aa8c85543afd8d417730acf54def),
+[`vim/triton-ad-wheel` at `403e3c833`](https://github.com/EnzymeAD/Enzyme-JAX/commit/403e3c833da636cce8ce21b4bb5ea40d3b074a33),
 which pins Enzyme [`241a827bb`](https://github.com/EnzymeAD/Enzyme/commit/241a827bbdf7db965c9eaf5d6adb2ebfb10f8806).
 It builds `//:wheel` for the running Python and installs the wheel into
 that same environment. The checkout is cached under `$XDG_CACHE_HOME/vtc`
