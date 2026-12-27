@@ -105,6 +105,7 @@ class _TritonOpt:
     noalias_args: tuple[int, ...] = ()
     gradient_rows: _GradientRows | None = None
     gradient_grid: _GradientGrid | None = None
+    num_stages: int = 0
 
     def post_ad(self, diff_name: str, runtime_names: Sequence[str], signature: Sequence[str],
                 activities: Sequence[str]) -> str:
@@ -143,6 +144,8 @@ class _TritonOpt:
             options.append("fp32-atomic-ftz=true")
         if grid:
             options.append("cuda-atomic-add=true")
+            if self.fast_math and self.num_stages > 0:
+                options.append(f"schedule-loop-loads={self.num_stages}")
         if rows:
             widths = [str(i) for i in rows.width_args if i in i32_args]
             if widths:
@@ -532,7 +535,12 @@ def _compose_pipeline_hook(previous_hook: _PipelineStagesHook | None, spec: _Dif
             return key, digest
 
         def custom_ttir(src: Any, metadata: dict[str, Any]) -> Any:
-            mod = _differentiate_ttir_module(original_ttir(src, metadata), spec)
+            # Use Triton's resolved depth for this autotune candidate. Triton
+            # already includes num_stages in the compilation cache key.
+            active = spec
+            if spec.opt.fast_math and spec.opt.gradient_grid:
+                active = replace(spec, opt=replace(spec.opt, num_stages=options.num_stages))
+            mod = _differentiate_ttir_module(original_ttir(src, metadata), active)
             _record_output_uses(mod, spec, metadata)
             return mod
 
@@ -1106,7 +1114,9 @@ def autodiff(
     This can change rounding independently of ``fast_math``.
     Use ``fast_math=True`` for finite softmax or log-softmax inputs to
     detach a shared maximum and differentiate matched FP32 log-softmax
-    from its normalized result. This can change derivative rounding.
+    from its normalized result. In reverse mode it also groups independent
+    loads across iterations of eligible recurrent loops according to Triton's
+    ``num_stages`` setting. These optimizations can change derivative rounding.
     Reverse mode automatically reloads eligible read-only tiles from disjoint
     CUDA PyTorch tensors.
     ``readonly_args`` independently promises that named inputs stay immutable.

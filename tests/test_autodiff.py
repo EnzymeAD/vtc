@@ -17,6 +17,7 @@ from vtc._autodiff import (
     DuplicatedNoNeed,
     _AutodiffKernel,
     _DiffSpec,
+    _GradientGrid,
     _TritonOpt,
     _autodiff_pipeline,
     _build_enzyme_module,
@@ -140,6 +141,22 @@ def test_reverse_optimization_options(monkeypatch):
         "enzyme-triton-opt{function=revdiffespecialized readonly-args=3,4 "
         "noalias-args=0 tensor-core-reduce=true},lower-enzyme-triton,canonicalize")
     assert _pipeline_cache_key(spec) != _pipeline_cache_key(inferred)
+
+    grid = _GradientGrid((1, 5, 7), (), (32, 1, 1))
+    with monkeypatch.context() as patch:
+        patch.setattr(vtc._autodiff, "_differentiate_ttir_module", lambda mod, active: active)
+        patch.setattr(vtc._autodiff, "_record_output_uses", lambda *_: None)
+        for fast_math in (False, True):
+            opt = replace(spec.opt, fast_math=fast_math, gradient_grid=grid)
+            hook = vtc._autodiff._compose_pipeline_hook(None, replace(spec, opt=opt))
+            for depth in (1, 5):
+                stages = {"ttir": lambda src, metadata: src}
+                hook(None, stages, SimpleNamespace(num_stages=depth), None, None)
+                active = stages["ttir"]("primal", {})
+                pre, post = active.pipeline("revdiffespecialized", signature, runtime).split("enzyme-wrap{...}")
+                assert "schedule-loop-loads" not in pre
+                assert (f"schedule-loop-loads={depth}" in post) == fast_math
+
     for name in ("BLOCK", "scale"):
         with pytest.raises(TypeError, match="runtime pointer"):
             replace(spec, opt=autodiff(kernel, readonly_args=name)._opt).pipeline("rev", signature, runtime)

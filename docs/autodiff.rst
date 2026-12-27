@@ -465,6 +465,17 @@ To also preserve the original row accumulation order, omit
   change derivative rounding. Separate uses of the unnormalized weights
   prevent the match.
 
+  In reverse mode, ``fast_math=True`` also enables load scheduling for recurrent
+  loops when VTC can supply the CUDA grid and disjoint pointer arguments.
+  For example, in ``h = exp(g[t]) * h + x[t]`` the next update depends on
+  ``h``, but the loads of ``g`` and ``x`` can start early. The compiler groups
+  as many iterations as Triton's ``num_stages`` setting requests. A loop's
+  explicit ``tl.range(num_stages=...)`` takes precedence over the launch
+  setting. One stage leaves the loop rolled. Tune ``num_stages`` in the
+  backward kernel's ``triton.Config`` alongside ``num_warps``. The compiler
+  preserves recurrence order and seed clears, but unrolling can change
+  reduction rounding and increase register pressure.
+
 Each configuration has a separate compilation cache entry.
 
 Use the pinned compiler wheel for both modes. A missing default pass fails
