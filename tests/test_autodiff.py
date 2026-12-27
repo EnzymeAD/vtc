@@ -155,6 +155,10 @@ def test_reverse_optimization_options(monkeypatch):
                 active = stages["ttir"]("primal", {})
                 pre, post = active.pipeline("revdiffespecialized", signature, runtime).split("enzyme-wrap{...}")
                 assert "schedule-loop-loads" not in pre
+                assert "narrow-carried-dot-inputs" not in pre
+                assert "narrow-negated-dot-inputs" not in pre
+                assert ("narrow-carried-dot-inputs=true" in post) == fast_math
+                assert ("narrow-negated-dot-inputs=true" in post) == fast_math
                 assert (f"schedule-loop-loads={depth}" in post) == fast_math
 
     for name in ("BLOCK", "scale"):
@@ -173,6 +177,37 @@ def test_reverse_optimization_options(monkeypatch):
     explicit = replace(spec, opt=_TritonOpt(), pass_pipeline="enzyme-wrap{...}")
     vtc._autodiff._differentiate_ttir_module("primal", explicit)
     assert optimized == []
+
+
+def test_negated_dot_shared_memory(monkeypatch):
+    @triton.jit
+    def kernel(X):
+        pass
+
+    diff = autodiff(kernel, fast_math=True)
+    opt = replace(diff._opt, gradient_grid=_GradientGrid((1,), (), (2, 1, 1)))
+    spec = _DiffSpec(diff._mode, ("X",), ("enzyme_dup",), ("X",), "test-version", None, False, opt=opt)
+    smaller = replace(spec, opt=replace(opt, narrow_negated_dot_inputs=False))
+    assert _pipeline_cache_key(smaller) != _pipeline_cache_key(spec)
+    post = smaller.pipeline("rev", ("*fp32",), spec.arg_activities)
+    assert "narrow-carried-dot-inputs=true" in post and "narrow-negated-dot-inputs" not in post
+
+    monkeypatch.setattr("triton.compiler.compiler.max_shared_mem", lambda device: 99 * 1024)
+    fits = SimpleNamespace(metadata=SimpleNamespace(shared=99 * 1024))
+    large = SimpleNamespace(metadata=SimpleNamespace(shared=104 * 1024))
+    small = SimpleNamespace(metadata=SimpleNamespace(shared=80 * 1024))
+    variants = []
+
+    def compile_kernel(*, grid, warmup):
+        assert warmup
+        variants.append(triton.knobs.runtime.add_stages_inspection_hook())
+        return small if variants[-1] == _pipeline_cache_key(smaller) else (fits if grid == (1,) else large)
+
+    monkeypatch.setattr(kernel, "run", compile_kernel)
+    assert diff._compile_derivative(spec, 0, (1,), (), {}) is fits
+    for _ in range(2):
+        assert diff._compile_derivative(spec, 0, (2,), (), {}) is small
+    assert variants == [_pipeline_cache_key(s) for s in (spec, spec, smaller, spec)]
 
 
 def test_forward_optimization_options():

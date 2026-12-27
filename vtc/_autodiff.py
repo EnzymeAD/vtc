@@ -106,6 +106,7 @@ class _TritonOpt:
     gradient_rows: _GradientRows | None = None
     gradient_grid: _GradientGrid | None = None
     num_stages: int = 0
+    narrow_negated_dot_inputs: bool = True
 
     def post_ad(self, diff_name: str, runtime_names: Sequence[str], signature: Sequence[str],
                 activities: Sequence[str]) -> str:
@@ -144,8 +145,12 @@ class _TritonOpt:
             options.append("fp32-atomic-ftz=true")
         if grid:
             options.append("cuda-atomic-add=true")
-            if self.fast_math and self.num_stages > 0:
-                options.append(f"schedule-loop-loads={self.num_stages}")
+            if self.fast_math:
+                options.append("narrow-carried-dot-inputs=true")
+                if self.narrow_negated_dot_inputs:
+                    options.append("narrow-negated-dot-inputs=true")
+                if self.num_stages > 0:
+                    options.append(f"schedule-loop-loads={self.num_stages}")
         if rows:
             widths = [str(i) for i in rows.width_args if i in i32_args]
             if widths:
@@ -903,6 +908,23 @@ class _AutodiffKernel:
         kernel.src.signature = {idx: ty for idx, ty in enumerate(expanded)}
         return runtime_arg_names
 
+    def _compile_derivative(self, spec: _DiffSpec, device, grid, args, kwargs):
+        from triton.compiler.compiler import max_shared_mem
+
+        with _autodiff_pipeline(spec):
+            kernel = self._kernel.run(*args, grid=grid, warmup=True, **kwargs)
+        # Triton chooses shared-memory layouts after TTIR. If converting the
+        # signed products is too large, keep the other fast_math rewrites.
+        # Cache the alternative on this device's specialization before launch.
+        if (spec.opt.fast_math and spec.opt.gradient_grid and spec.opt.narrow_negated_dot_inputs
+                and kernel.metadata.shared > max_shared_mem(device)):
+            if not hasattr(kernel, "_vtc_without_negated_dots"):
+                opt = replace(spec.opt, narrow_negated_dot_inputs=False)
+                with _autodiff_pipeline(replace(spec, opt=opt)):
+                    kernel._vtc_without_negated_dots = self._kernel.run(*args, grid=grid, warmup=True, **kwargs)
+            return kernel._vtc_without_negated_dots
+        return kernel
+
     def run(self, *args, grid, warmup, **kwargs):
         from triton.backends.driver import GPUDriver
         from triton.runtime.driver import driver
@@ -993,8 +1015,7 @@ class _AutodiffKernel:
                 if replay:
                     spec = replace(spec, opt=replace(spec.opt, noalias_args=replay))
 
-        with _autodiff_pipeline(spec):
-            kernel = self._kernel.run(*compile_args, grid=grid, warmup=True, **compile_kwargs)
+        kernel = self._compile_derivative(spec, device, grid, compile_args, compile_kwargs)
         for name in outputs.values():
             if name not in getattr(kernel.metadata, "vtc_unused_outputs", ()):
                 raise _RequiredPrimal(f"DuplicatedNoNeed output {name!r} is still used by the derivative")
@@ -1114,7 +1135,10 @@ def autodiff(
     This can change rounding independently of ``fast_math``.
     Use ``fast_math=True`` for finite softmax or log-softmax inputs to
     detach a shared maximum and differentiate matched FP32 log-softmax
-    from its normalized result. In reverse mode it also groups independent
+    from its normalized result. In reverse mode it can also round an FP32
+    loop variable to FP16 or BF16 when used as a gradient dot input, and
+    recover negated FP16 or BF16 dot operands. The loop variable and dot
+    accumulator stay FP32. It also groups independent
     loads across iterations of eligible recurrent loops according to Triton's
     ``num_stages`` setting. These optimizations can change derivative rounding.
     Reverse mode automatically reloads eligible read-only tiles from disjoint

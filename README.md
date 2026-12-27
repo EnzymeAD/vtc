@@ -18,8 +18,11 @@ use FP16 or BF16 operands and FP32 dot accumulation. The gradient buffer
 keeps its original type. Check the [precision and rounding limits](docs/autodiff.rst#per-kernel-optimization-options).
 Set `fast_math=True` to treat a shared softmax or log-softmax maximum as
 constant during AD. For FP32 log-softmax the derivative then uses the
-normalized log probabilities directly. In reverse mode this option also
-uses Triton's `num_stages` to issue independent recurrent loads early.
+normalized log probabilities directly. In reverse mode a gradient dot
+can use an FP16 or BF16 copy of an FP32 loop state or recover a negated
+FP16 or BF16 operand. The state and dot accumulator stay FP32.
+This option also uses Triton's `num_stages` to
+issue independent recurrent loads early.
 This can change reduction rounding and increase register pressure.
 Use `vtc.DuplicatedNoNeed(output, seed)` for a disjoint, write-only output
 when you need only the gradients. Use `vtc.Duplicated(output, seed)` to keep
