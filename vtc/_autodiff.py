@@ -942,7 +942,10 @@ class _AutodiffKernel:
             # Use the same launch bounds for the single-writer proof and execution.
             grid = grid(bound_args)
         if default_reverse and (type(grid) is tuple or self._opt.overwrite_grad_args):
-            gradients = tuple(name for name, activity in zip(arg_names, activities) if activity == "enzyme_dup")
+            # DuplicatedNoNeed omits the primal store. Gradient motion still
+            # needs the seed index to check for races with the seed clear.
+            gradients = tuple(name for name, activity in zip(arg_names, activities)
+                              if activity in ("enzyme_dup", "enzyme_dupnoneed"))
         indices = ()
         if default_reverse or outputs:
             # A store through another argument can overwrite a saved tile
@@ -950,7 +953,7 @@ class _AutodiffKernel:
             # TODO: Relax the disjointness check for shared read-only inputs
             # if a benchmark loses replay here. Keep the in-place output test.
             indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, self._opt,
-                                    seed_names + gradients)
+                                    gradients or seed_names)
             for index, name in outputs.items():
                 if index not in indices:
                     raise _RequiredPrimal(f"DuplicatedNoNeed output {name!r} requires disjoint CUDA tensor storage")
@@ -973,8 +976,8 @@ class _AutodiffKernel:
                     opt = _gradient_options(spec.opt, grid, positions, flat_args_by_name, zeroed, shadows,
                                             capability=int(target.arch))
                     spec = replace(spec, opt=opt)
-                # Keep shadow candidates out of immutable primal replay.
-                indices = tuple(i for i in indices if i not in shadows)
+                # Borrowable seeds also need the disjointness proof for replay and launch.
+                indices = tuple(i for i in indices if i not in shadows or i in seeds)
             if default_reverse:
                 # A split reduction can reread a disjoint seed in other
                 # programs. Enzyme still rejects any visible seed clear.

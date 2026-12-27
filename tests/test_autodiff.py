@@ -546,7 +546,7 @@ def test_scratch_allocator_restored_on_failure():
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
-def test_reverse_duplicated_no_need_masked_output(fresh_triton_cache):
+def test_reverse_duplicated_no_need_masked_output(fresh_triton_cache, monkeypatch):
     @triton.jit
     def square(y, x, n):
         offsets = tl.arange(0, 64)
@@ -558,7 +558,14 @@ def test_reverse_duplicated_no_need_masked_output(fresh_triton_cache):
     dx, seed = torch.zeros_like(x), torch.ones_like(y)
     reverse = autodiff(square)
     args = DuplicatedNoNeed(y, seed), Duplicated(x, dx), 43
+    pipeline = Mock(wraps=_autodiff_pipeline)
+    monkeypatch.setattr(vtc._autodiff, "_autodiff_pipeline", pipeline)
     omitted = reverse[(1,)](*args)
+    # The output primal is unused, but gradient motion still needs the seed.
+    opt = pipeline.call_args.args[0].opt
+    assert opt.gradient_grid.args == (1, 3)
+    assert opt.gradient_grid.zeroed_args == ()
+    assert opt.noalias_args == (2,)
     assert omitted.metadata.vtc_unused_outputs == ["y"]
     # Only the seed clear and the ordinary FP32 gradient update remain.
     assert omitted.asm["ttir"].count("tt.store") == 2
