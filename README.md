@@ -31,7 +31,7 @@ When a short loop accumulates a matrix only to sum its rows, the optimizer
 can carry an FP32 vector instead. This changes the order of addition when
 the loop permits reassociation.
 Reverse AD automatically reloads eligible immutable inputs on disjoint
-CUDA PyTorch storage. Shared inputs keep their saved values by default.
+CUDA PyTorch storage. Views sharing an allocation keep their saved tiles.
 For shared FP32 gradients such as LayerNorm and RMSNorm weights, reverse AD
 also sums contributions along a broadcast axis before the atomic add by
 default. Other programs can still update the same feature.

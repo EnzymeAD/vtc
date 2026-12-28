@@ -78,7 +78,9 @@ with `vtc.Duplicated` and mark inactive pointers with `vtc.Const`. Raw
 reverse adds to input gradients. Zero them for each independent launch and
 autotuning trial. Restore output seeds too, since ordinary stores consume
 them. On versions with `zeroed_grad_args`, this is a promise about the
-buffers you already cleared. Omit it for accumulation. Check
+buffers you already cleared. Omit it for accumulation. VTC automatically
+checks whether reverse mode can reload immutable inputs from disjoint
+CUDA storage. Views sharing an allocation keep their saved tiles. Check
 `docs/autodiff.rst` at the installed revision before reusing forward outputs,
 omitting buffers or changing numerical options.
 

@@ -99,7 +99,6 @@ class _GradientGrid:
 @dataclass(frozen=True)
 class _TritonOpt:
     fast_math: bool = False
-    readonly_args: tuple[str, ...] = ()
     zeroed_grad_args: tuple[str, ...] = ()
     noalias_args: tuple[int, ...] = ()
     saved_outputs: tuple[str, ...] = ()
@@ -123,11 +122,6 @@ class _TritonOpt:
             index += 1 if activity == "enzyme_const" else 2
 
         options = [f"function={diff_name}"]
-        if self.readonly_args:
-            for name in self.readonly_args:
-                if name not in pointers:
-                    raise TypeError(f"readonly-args requires a runtime pointer argument, got {name!r}")
-            options.append(f"readonly-args={','.join(pointers[name] for name in self.readonly_args)}")
         if self.noalias_args:
             options.append(f"noalias-args={','.join(map(str, self.noalias_args))}")
         if self.saved_outputs:
@@ -638,7 +632,7 @@ def _flatten_arg(arg: Any, configured_activity: str | None) -> tuple[Any, tuple[
 
 
 def _noalias_args(arg_names: Sequence[str], specialization, flat_args: dict[str, tuple[Any, ...]],
-                  device: int, opt: _TritonOpt, shadow_names: Sequence[str] = ()) -> tuple[int, ...]:
+                  device: int, shadow_names: Sequence[str] = ()) -> tuple[int, ...]:
     """Return disjoint primal and candidate shadow indices for this launch."""
     torch = sys.modules.get("torch")
     if torch is None:
@@ -660,8 +654,7 @@ def _noalias_args(arg_names: Sequence[str], specialization, flat_args: dict[str,
                 return ()
             index += 1
             continue
-        if name not in opt.readonly_args:
-            candidates.append(index)
+        candidates.append(index)
         if name in shadow_names:
             candidates.append(index + 1)
         for value in args:
@@ -811,12 +804,11 @@ class _AutodiffKernel:
                 raise ValueError("pass_pipeline replaces the default pipeline and cannot take EnzymeTritonOpt options")
         if opt.saved_outputs and mode != _REVERSE_MODE:
             raise ValueError("saved_output_args requires reverse mode")
-        if mode != _REVERSE_MODE and (opt.readonly_args or opt.zeroed_grad_args):
-            raise ValueError("readonly_args and zeroed_grad_args require reverse mode")
-        inputs = (*opt.readonly_args, *opt.zeroed_grad_args)
-        if set(opt.saved_outputs).intersection(inputs):
-            raise ValueError("saved_output_args cannot also be inputs")
-        for name in (*inputs, *opt.saved_outputs):
+        if opt.zeroed_grad_args and mode != _REVERSE_MODE:
+            raise ValueError("zeroed_grad_args requires reverse mode")
+        if set(opt.saved_outputs).intersection(opt.zeroed_grad_args):
+            raise ValueError("saved_output_args and zeroed_grad_args must be disjoint")
+        for name in (*opt.zeroed_grad_args, *opt.saved_outputs):
             if name not in kernel.arg_names:
                 raise ValueError(f"Unknown Triton kernel argument {name!r} for EnzymeTritonOpt")
         if opt.saved_outputs:
@@ -888,8 +880,6 @@ class _AutodiffKernel:
             if activity == "enzyme_dupnoneed":
                 if self._mode != _REVERSE_MODE:
                     raise TypeError("DuplicatedNoNeed requires reverse mode")
-                if name in self._opt.readonly_args:
-                    raise ValueError(f"DuplicatedNoNeed output {name!r} cannot also be listed in readonly_args")
                 if isinstance(arg, _InferredOutput) and arg.borrow_seed:
                     seed_names.append(name)
             bound.arguments[name] = compile_arg
@@ -1005,8 +995,7 @@ class _AutodiffKernel:
             # between the forward and reverse sweeps of the same launch.
             # TODO: Relax the disjointness check for shared read-only inputs
             # if a benchmark loses replay here. Keep the in-place output test.
-            indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, self._opt,
-                                    gradients or seed_names)
+            indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, gradients or seed_names)
             for index, name in outputs.items():
                 if name in saved_names:
                     if index not in indices or (name in seed_names and index + 1 not in indices):
@@ -1092,7 +1081,6 @@ class _ForwardOptions(TypedDict, total=False):
 
 
 class _DiffOptions(_ForwardOptions, total=False):
-    readonly_args: Sequence[str]
     zeroed_grad_args: Sequence[str]
     saved_output_args: Sequence[str]
 
@@ -1118,7 +1106,6 @@ def autodiff(
     pass_pipeline: str | None = None,
     strong_zero: bool = False,
     fast_math: bool = False,
-    readonly_args: Sequence[str] = (),
     zeroed_grad_args: Sequence[str] = (),
     saved_output_args: Sequence[str] = (),
 ) -> _AutodiffKernel | _KernelDecorator:
@@ -1162,7 +1149,7 @@ def autodiff(
     ``num_stages`` setting. These optimizations can change derivative rounding.
     Reverse mode automatically reloads eligible read-only tiles from disjoint
     CUDA PyTorch tensors.
-    ``readonly_args`` independently promises that named inputs stay immutable.
+    Inputs sharing storage retain their saved tiles.
     ``zeroed_grad_args`` promises that the named Duplicated inputs' gradient
     buffers start at positive zero on every launch. The first exclusive
     write can skip the load. The caller still initializes the buffers.
@@ -1182,8 +1169,8 @@ def autodiff(
     def names(args: Sequence[str]) -> tuple[str, ...]:
         return (args,) if isinstance(args, str) else tuple(dict.fromkeys(args))
 
-    opt = _TritonOpt(fast_math=fast_math, readonly_args=names(readonly_args),
-                     zeroed_grad_args=names(zeroed_grad_args), saved_outputs=names(saved_output_args))
+    opt = _TritonOpt(fast_math=fast_math, zeroed_grad_args=names(zeroed_grad_args),
+                     saved_outputs=names(saved_output_args))
 
     def decorator(fn: JITFunction[Any]) -> _AutodiffKernel:
         return _AutodiffKernel(

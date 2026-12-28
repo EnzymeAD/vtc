@@ -121,7 +121,7 @@ def test_reverse_optimization_options(monkeypatch):
     def kernel(X, BLOCK: tl.constexpr, scale, K, V, O):
         pass
 
-    diff = autodiff(kernel, readonly_args=("K", "V"), fast_math=True)
+    diff = autodiff(kernel, fast_math=True)
     activities = ("enzyme_dupnoneed", "enzyme_const", "enzyme_const", "enzyme_const", "enzyme_dup", "enzyme_dup")
     spec = _DiffSpec(diff._mode, tuple(kernel.arg_names), activities, ("X", "scale", "K", "V", "O"),
                      "test-version", None, False, opt=diff._opt)
@@ -131,15 +131,15 @@ def test_reverse_optimization_options(monkeypatch):
     assert spec.pipeline("revdiffespecialized", signature, runtime) == (
         "enzyme-triton-opt{detach-softmax-shift=true},enzyme-wrap{...},canonicalize,"
         "remove-unnecessary-enzyme-ops,canonicalize,"
-        "enzyme-triton-opt{function=revdiffespecialized readonly-args=3,4 tensor-core-reduce=true},"
+        "enzyme-triton-opt{function=revdiffespecialized tensor-core-reduce=true},"
         "lower-enzyme-triton,canonicalize")
-    inferred = replace(spec, opt=replace(spec.opt, noalias_args=(0,)))
+    inferred = replace(spec, opt=replace(spec.opt, noalias_args=(3, 4)))
     pre, post = inferred.pipeline("revdiffespecialized", signature, runtime).split("enzyme-wrap{...}")
     assert pre == "enzyme-triton-opt{detach-softmax-shift=true},"
     assert post == (
         ",canonicalize,remove-unnecessary-enzyme-ops,canonicalize,"
-        "enzyme-triton-opt{function=revdiffespecialized readonly-args=3,4 "
-        "noalias-args=0 tensor-core-reduce=true},lower-enzyme-triton,canonicalize")
+        "enzyme-triton-opt{function=revdiffespecialized noalias-args=3,4 "
+        "tensor-core-reduce=true},lower-enzyme-triton,canonicalize")
     assert _pipeline_cache_key(spec) != _pipeline_cache_key(inferred)
 
     grid = _GradientGrid((1, 5, 7), (), (32, 1, 1))
@@ -161,12 +161,7 @@ def test_reverse_optimization_options(monkeypatch):
                 assert ("narrow-negated-dot-inputs=true" in post) == fast_math
                 assert (f"schedule-loop-loads={depth}" in post) == fast_math
 
-    for name in ("BLOCK", "scale"):
-        with pytest.raises(TypeError, match="runtime pointer"):
-            replace(spec, opt=autodiff(kernel, readonly_args=name)._opt).pipeline("rev", signature, runtime)
-    for opt in (_TritonOpt(), replace(spec.opt, readonly_args=()),
-                replace(spec.opt, fast_math=False)):
-        assert _pipeline_cache_key(spec) != _pipeline_cache_key(replace(spec, opt=opt))
+    assert _pipeline_cache_key(spec) != _pipeline_cache_key(replace(spec, opt=_TritonOpt()))
 
     optimized = []
     monkeypatch.setattr(vtc._autodiff, "_optimize_ttir", optimized.append)
@@ -220,10 +215,6 @@ def test_forward_optimization_options():
     assert spec.pipeline("fwddiffekernel", ("*fp32",), spec.arg_activities) == (
         "enzyme-triton-opt{detach-softmax-shift=true},enzyme-wrap{...},canonicalize,"
         "remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt")
-    with pytest.raises(ValueError, match="require reverse mode"):
-        fwddiff(kernel, readonly_args=("X",))
-    with pytest.raises(ValueError, match="Unknown Triton kernel argument"):
-        autodiff(kernel, readonly_args="missing")
     with pytest.raises(ValueError, match="pass_pipeline replaces"):
         autodiff(kernel, pass_pipeline="enzyme-wrap{...}", fast_math=True)
     with pytest.raises(TypeError, match="fast_math must be a boolean"):
@@ -235,13 +226,13 @@ def test_zeroed_grad_args_validation():
     def kernel(x):
         pass
 
-    with pytest.raises(ValueError, match="require reverse mode"):
+    with pytest.raises(ValueError, match="requires reverse mode"):
         autodiff(kernel, mode="ForwardMode", zeroed_grad_args="x")
     with pytest.raises(ValueError, match="Unknown Triton kernel argument"):
         autodiff(kernel, zeroed_grad_args="dx")
     with pytest.raises(ValueError, match="pass_pipeline replaces"):
         autodiff(kernel, pass_pipeline="enzyme-wrap{...}", zeroed_grad_args="x")
-    reverse = autodiff(readonly_args="x", zeroed_grad_args=("x", "x"))(kernel)
+    reverse = autodiff(zeroed_grad_args=("x", "x"))(kernel)
     assert reverse._opt.zeroed_grad_args == ("x",)
     for arg in (Const(object()), DuplicatedNoNeed(object(), object())):
         with pytest.raises(TypeError, match="zeroed_grad_args requires a Duplicated input"):
@@ -278,20 +269,21 @@ def test_auto_replay_checks_all_pointer_arguments():
     x, dx, weight, out, seed = (torch.empty(64, device="cuda") for _ in range(5))
     args = dict(x=(x, dx), BLOCK=(64,), scale=(1.5,), weight=(weight,), out=(out, seed))
 
-    def candidates(opt=_TritonOpt(), **overrides):
-        return _noalias_args(names, specialization, args | overrides, device, opt)
+    def candidates(**overrides):
+        return _noalias_args(names, specialization, args | overrides, device)
 
     assert candidates() == (0, 3, 4)
-    assert candidates(_TritonOpt(readonly_args=("weight",))) == (0, 4)
+    # Even non-overlapping views share the allocation a raw pointer can address.
+    assert candidates(x=(x[:32], dx), weight=(x[32:],)) == (4,)
     assert candidates(weight=(x[16:],)) == (4,)
     assert candidates(weight=(dx[16:],)) == (0, 4)
     assert candidates(out=(out, x)) == (3, 4)
     assert candidates(out=(out, weight.data_ptr())) == ()
     assert candidates(weight=(torch.empty(64),)) == ()
     assert candidates(weight=(weight[:0],)) == ()
-    assert _noalias_args(names, specialization, args, device, _TritonOpt(), ("out",)) == (0, 3, 4, 5)
+    assert _noalias_args(names, specialization, args, device, ("out",)) == (0, 3, 4, 5)
     shared = args | {"weight": (seed[16:],)}
-    assert _noalias_args(names, specialization, shared, device, _TritonOpt(), ("out",)) == (0, 4)
+    assert _noalias_args(names, specialization, shared, device, ("out",)) == (0, 4)
 
 
 @pytest.mark.parametrize("mode", ["ForwardMode", "ReverseModeCombined"])
@@ -334,8 +326,6 @@ def test_duplicated_no_need_is_reverse_only():
         fwddiff(kernel)._flatten_args((arg,), {})
     with pytest.raises(TypeError, match="requires reverse mode"):
         fwddiff(kernel, arg_activities=("dupnoneed",))
-    with pytest.raises(ValueError, match="cannot also be listed"):
-        autodiff(kernel, readonly_args="out")._flatten_args((arg,), {})
 
 
 def test_named_saved_output_contract():
@@ -354,9 +344,8 @@ def test_named_saved_output_contract():
         autodiff(kernel, saved_output_args="missing")
     with pytest.raises(ValueError, match="requires reverse mode"):
         autodiff(kernel, saved_output_args="y", mode="ForwardMode")
-    for option in ("readonly_args", "zeroed_grad_args"):
-        with pytest.raises(ValueError, match="cannot also be inputs"):
-            autodiff(kernel, saved_output_args="y", **{option: "y"})
+    with pytest.raises(ValueError, match="must be disjoint"):
+        autodiff(kernel, saved_output_args="y", zeroed_grad_args="y")
     with pytest.raises(TypeError, match="Conflicting activity"):
         diff._flatten_args((DuplicatedNoNeed(y, seed), Const(lse)), {})
     with pytest.raises(TypeError, match="requires a tensor"):
@@ -676,10 +665,7 @@ def test_optimized_softmax_compile(mode, fast_math, fresh_triton_cache):
 
     names = ("x", "out")
     source = ASTSource(softmax, signature=dict.fromkeys(names, "*fp32"))
-    if mode == "ForwardMode":
-        diff = fwddiff(softmax, fast_math=fast_math)
-    else:
-        diff = autodiff(softmax, fast_math=fast_math, readonly_args="x")
+    diff = autodiff(softmax, mode=mode, fast_math=fast_math)
     output = "enzyme_dup" if mode == "ForwardMode" else "enzyme_dupnoneed"
     spec = _DiffSpec(mode, names, ("enzyme_dup", output), names, _enzyme_version(), None, False, opt=diff._opt)
     with _autodiff_pipeline(spec):
@@ -1004,8 +990,6 @@ def test_reverse_auto_replay_specializes_on_aliases(static, fresh_triton_cache):
     assert taped.metadata.global_scratch_size == 4 * 64 * 4
     control = vtc._autodiff._enzyme_pipeline("ReverseModeCombined")
     assert run(autodiff(sum_squares, pass_pipeline=control)).metadata.global_scratch_size == 4 * 64 * 4
-    explicit = run(autodiff(sum_squares, readonly_args="x"))
-    assert explicit.metadata.global_scratch_size == 0
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

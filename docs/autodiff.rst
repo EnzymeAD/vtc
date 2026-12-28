@@ -463,27 +463,24 @@ To also preserve the original row accumulation order, omit
 
 .. code-block:: python
 
+   # VTC checks whether K and V can be reloaded on each launch.
    reverse = autodiff(attention_stream)
-   reverse = autodiff(attention_stream, readonly_args=("K", "V"))
    fresh = autodiff(attention_stream, zeroed_grad_args=("Q", "K", "V"))
    softmax_vjp = autodiff(softmax, fast_math=True)
 
-* ``readonly_args`` is an explicit promise of launch-wide immutability
-  for the named reverse-mode inputs. The caller must rule out writes
-  through aliases. This allows replay even when VTC cannot prove that
-  the arguments have separate storage. The compiler rejects visible writes
-  through those arguments. Use original kernel argument names. VTC
-  resolves them after specialization and accounts for shadow arguments.
-  For example, K and V become positions 2 and 4 in
-  ``(Q, dQ, K, dK, V, dV, O, dO)``.
+For ``attention_stream``, the default reverse pipeline can reload K and V
+tiles when their CUDA allocations are disjoint from all other arguments
+and the compiler verifies that the kernel only reads them. If K and V are
+views into one packed allocation, VTC keeps their saved tiles. See
+`Loop tapes in reverse mode`_.
+
 * ``zeroed_grad_args`` promises that the gradient buffers of the named
   ``Duplicated`` inputs contain positive zero before every reverse launch.
   Use the primal argument names. In the example these identify dQ, dK
   and dV at positions 1, 3 and 5. VTC can skip loading the old value on
   the first proven exclusive write. Keep the zero initialization
   because shared updates can still use atomics and masks can leave elements
-  unwritten. This option neither allocates nor clears memory. It is independent
-  of ``readonly_args``, which describes the primal.
+  unwritten. This option neither allocates nor clears memory.
 * ``fast_math`` defaults to ``False``. It lets ``fwddiff`` and ``autodiff``
   treat the stabilizing maximum as constant when a softmax or log-softmax
   normalizes over the same axis. Use it for finite logits. For a matched
