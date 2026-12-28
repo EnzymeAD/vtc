@@ -77,7 +77,7 @@ JIT kernel through its ``primal`` property.
 
 Use ``Duplicated(primal, gradient)`` for each active pointer argument.
 The derivative kernel adds input gradients to the supplied buffers.
-For fresh gradients, initialize the buffers to zero or use ``overwrite_grad_args``.
+For fresh gradients, initialize the buffers to zero before each launch.
 Set each output gradient buffer to the required seed before each launch.
 An ordinary store consumes and clears the seed at the written address.
 Masked stores leave the other seed values unchanged. An output named in
@@ -123,18 +123,8 @@ For the vector-add kernel above:
 Here ``zeroed_grad_args`` names the two inputs whose gradient buffers the
 caller has already zeroed. Omit an input from this tuple when accumulating
 into a prefilled buffer. A gradient that starts at zero on the first launch
-may already contain contributions on the second.
-
-If you want fresh gradients on every launch, you can let VTC handle
-initialization. Use separate CUDA PyTorch buffers for each input gradient.
-
-.. code-block:: python
-
-   dx, dy = torch.empty_like(x), torch.empty_like(y)
-   doutput.fill_(1)
-   reverse = autodiff(add_kernel, overwrite_grad_args=("x_ptr", "y_ptr"))
-   reverse[grid](Duplicated(x, dx), Duplicated(y, dy),
-                 Duplicated(output, doutput), Const(output.numel()), BLOCK_SIZE=1024)
+may already contain contributions on the second. When autotuning, reset
+the buffers before every trial as well as the final launch.
 
 When you need only gradients, use ``DuplicatedNoNeed(output, seed)`` for a
 write-only output. This reverse-mode activity still supplies a pointer pair.
@@ -194,9 +184,9 @@ loss and an auxiliary normalizer, and only the loss receives a gradient.
 .. code-block:: python
 
    kernel[grid](x, loss, normalizer, BLOCK=128)
-   dx = torch.empty_like(x)
+   dx = torch.zeros_like(x)
    reverse = vtc.autodiff(
-       kernel, fast_math=True, overwrite_grad_args=("x",),
+       kernel, fast_math=True, zeroed_grad_args=("x",),
        saved_output_args=("loss", "normalizer"),
    )
    reverse[grid](
@@ -237,10 +227,8 @@ pointer escapes are unsupported. Use the direct launcher for this API.
 
 On CUDA, VTC checks PyTorch gradient buffers for disjoint storage before
 specializing the post-AD ``enzyme-triton-opt`` pass. For a tuple grid, VTC
-supplies upper bounds on all three program axes. With ``zeroed_grad_args``,
-``overwrite_grad_args`` or ``saved_output_args``, VTC resolves callable grids
-before specialization. With ``overwrite_grad_args``, VTC specializes on the
-exact grid to check which elements are written.
+supplies upper bounds on all three program axes. With ``zeroed_grad_args``
+or ``saved_output_args``, VTC resolves callable grids before specialization.
 For dense rows with a runtime stride it can supply the exact row width and column tile
 count. VTC also specializes on exact runtime i32 arguments matching
 multidimensional gradient shapes. These facts let the compiler reason
@@ -478,7 +466,6 @@ To also preserve the original row accumulation order, omit
    reverse = autodiff(attention_stream)
    reverse = autodiff(attention_stream, readonly_args=("K", "V"))
    fresh = autodiff(attention_stream, zeroed_grad_args=("Q", "K", "V"))
-   overwrite = autodiff(attention_stream, overwrite_grad_args=("Q", "K", "V"))
    softmax_vjp = autodiff(softmax, fast_math=True)
 
 * ``readonly_args`` is an explicit promise of launch-wide immutability
@@ -497,14 +484,6 @@ To also preserve the original row accumulation order, omit
   because shared updates can still use atomics and masks can leave elements
   unwritten. This option neither allocates nor clears memory. It is independent
   of ``readonly_args``, which describes the primal.
-* ``overwrite_grad_args`` requests a fresh gradient for each named
-  ``Duplicated`` input on every launch, including autotuning trials.
-  Pass disjoint CUDA PyTorch buffers. VTC skips initialization when
-  the derivative writes the entire buffer without reading it. For
-  example, a single writer may update only the first 59 elements of a
-  64-element gradient. VTC then clears the buffer before the launch
-  so the remaining five elements are zero. A shared atomic update also
-  requires a clear. Do not list the same input in both gradient options.
 * ``fast_math`` defaults to ``False``. It lets ``fwddiff`` and ``autodiff``
   treat the stabilizing maximum as constant when a softmax or log-softmax
   normalizes over the same axis. Use it for finite logits. For a matched

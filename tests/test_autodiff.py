@@ -230,24 +230,21 @@ def test_forward_optimization_options():
         autodiff(kernel, fast_math="false")
 
 
-@pytest.mark.parametrize("option", ["zeroed_grad_args", "overwrite_grad_args"])
-def test_fresh_grad_args_validation(option):
+def test_zeroed_grad_args_validation():
     @triton.jit
     def kernel(x):
         pass
 
     with pytest.raises(ValueError, match="require reverse mode"):
-        autodiff(kernel, mode="ForwardMode", **{option: "x"})
+        autodiff(kernel, mode="ForwardMode", zeroed_grad_args="x")
     with pytest.raises(ValueError, match="Unknown Triton kernel argument"):
-        autodiff(kernel, **{option: "dx"})
+        autodiff(kernel, zeroed_grad_args="dx")
     with pytest.raises(ValueError, match="pass_pipeline replaces"):
-        autodiff(kernel, pass_pipeline="enzyme-wrap{...}", **{option: "x"})
-    with pytest.raises(ValueError, match="must be disjoint"):
-        autodiff(kernel, zeroed_grad_args="x", overwrite_grad_args="x")
-    reverse = autodiff(readonly_args="x", **{option: ("x", "x")})(kernel)
-    assert getattr(reverse._opt, option) == ("x",)
+        autodiff(kernel, pass_pipeline="enzyme-wrap{...}", zeroed_grad_args="x")
+    reverse = autodiff(readonly_args="x", zeroed_grad_args=("x", "x"))(kernel)
+    assert reverse._opt.zeroed_grad_args == ("x",)
     for arg in (Const(object()), DuplicatedNoNeed(object(), object())):
-        with pytest.raises(TypeError, match=f"{option} requires a Duplicated input"):
+        with pytest.raises(TypeError, match="zeroed_grad_args requires a Duplicated input"):
             reverse._flatten_args((), {"x": arg})
 
 
@@ -357,7 +354,7 @@ def test_named_saved_output_contract():
         autodiff(kernel, saved_output_args="missing")
     with pytest.raises(ValueError, match="requires reverse mode"):
         autodiff(kernel, saved_output_args="y", mode="ForwardMode")
-    for option in ("readonly_args", "zeroed_grad_args", "overwrite_grad_args"):
+    for option in ("readonly_args", "zeroed_grad_args"):
         with pytest.raises(ValueError, match="cannot also be inputs"):
             autodiff(kernel, saved_output_args="y", **{option: "y"})
     with pytest.raises(TypeError, match="Conflicting activity"):
@@ -408,10 +405,11 @@ def test_reuse_saved_output(active, fresh_triton_cache):
     dy = torch.randn_like(y)
     dz = torch.randn_like(z)
     before = [v.clone() for v in (y, dy, dz)]
-    reverse = autodiff(kernel, fast_math=True, overwrite_grad_args="x", saved_output_args="y")
+    reverse = autodiff(kernel, fast_math=True, zeroed_grad_args="x", saved_output_args="y")
     output = Duplicated(y, dy) if active else Const(y)
     args = (Duplicated(x, dx), output, DuplicatedNoNeed.from_seed(dz))
     for _ in range(2):
+        dx.zero_()
         k = reverse[lambda meta: (256 // meta["BLOCK"],)](*args, BLOCK=64)
         assert "math.exp" not in k.asm["ttir"]
         assert k.asm["ttir"].count("tt.store ") == 1
@@ -425,7 +423,8 @@ def test_reuse_saved_output(active, fresh_triton_cache):
             reverse[(4,)](args[0], alias, args[2], BLOCK=64)
     # The ordinary specialization must still materialize y after a cache hit.
     y.zero_()
-    ordinary = autodiff(kernel, fast_math=True, overwrite_grad_args="x")
+    dx.zero_()
+    ordinary = autodiff(kernel, fast_math=True, zeroed_grad_args="x")
     ordinary[(4,)](*args, BLOCK=64)
     torch.testing.assert_close(y, x.exp())
 
@@ -443,11 +442,12 @@ def test_mixed_saved_outputs(fresh_triton_cache):
         tl.store(z + i, term * value)
 
     x = torch.linspace(-1, 1, 256, device="cuda")
-    e, y, z, dx = [torch.empty_like(x) for _ in range(4)]
+    e, y, z = [torch.empty_like(x) for _ in range(3)]
+    dx = torch.zeros_like(x)
     kernel[(4,)](x, e, y, z, BLOCK=64)
     dy, dz = torch.randn_like(x), torch.randn_like(x)
     before = [t.clone() for t in (e, y, dy, dz)]
-    reverse = autodiff(kernel, fast_math=True, overwrite_grad_args=("x",), saved_output_args=("e", "y"))
+    reverse = autodiff(kernel, fast_math=True, zeroed_grad_args=("x",), saved_output_args=("e", "y"))
     k = reverse[(4,)](Duplicated(x, dx), Const(e), Duplicated(y, dy), DuplicatedNoNeed.from_seed(dz), BLOCK=64)
     assert "math.exp" not in k.asm["ttir"]
     assert k.asm["ttir"].count("tt.store ") == 1
@@ -478,8 +478,8 @@ def test_saved_output_normalization(fresh_triton_cache):
     expected = torch.zeros_like(x)
     expected[:3] = (dy[:3, None] * x[:3].double().softmax(1)).float()
     saved, incoming = y.clone(), dy.clone()
-    dx = torch.empty_like(x)
-    reverse = autodiff(normalizer, fast_math=True, overwrite_grad_args=("x",), saved_output_args=("y",))
+    dx = torch.zeros_like(x)
+    reverse = autodiff(normalizer, fast_math=True, zeroed_grad_args=("x",), saved_output_args=("y",))
     k = reverse[(4,)](Duplicated(x, dx), Duplicated(y, dy))
     assert k.asm["ttir"].count('"tt.reduce"') == 1
     assert "arith.maxnumf" not in k.asm["ttir"]
@@ -834,15 +834,11 @@ def test_zeroed_grad_args(fresh_triton_cache):
     reverse = autodiff(add_bias)
     fresh = autodiff(add_bias, zeroed_grad_args=("x", "bias"))
     bias_only = autodiff(add_bias, zeroed_grad_args="bias")
-    overwrite = autodiff(add_bias, overwrite_grad_args=("x", "bias"))
     dx, db = torch.empty_like(x), torch.empty_like(bias)
-    for diff, initial in ((reverse, 3.), (fresh, 0.), (bias_only, 5.), (overwrite, 0.), (reverse, 7.)):
+    for diff, initial in ((reverse, 3.), (fresh, 0.), (bias_only, 5.), (reverse, 7.)):
         bias_initial = initial if diff is reverse else 0.
-        # Reuse the previous batch's buffers for overwrite, including the
-        # masked tail and the bias shared between both programs.
-        if diff is not overwrite:
-            dx.fill_(initial)
-            db.fill_(bias_initial)
+        dx.fill_(initial)
+        db.fill_(bias_initial)
         grid = Mock(return_value=(2,))
         compiled = diff[grid if diff is fresh else (2,)](
             x=Duplicated(x, dx), BLOCK=32, bias=Duplicated(bias, db), out=DuplicatedNoNeed.from_seed(seed))
@@ -851,15 +847,12 @@ def test_zeroed_grad_args(fresh_triton_cache):
         ir = compiled.asm["ttir"]
         # Only x has one writer. Both programs still add into bias.
         assert ir.count("tt.atomic_rmw") == 1
-        assert ir.count("tt.load") == (1 if diff in (fresh, overwrite) else 2)
+        assert ir.count("tt.load") == (1 if diff is fresh else 2)
         expected = torch.ones_like(x)
         expected[59:] = 0
         torch.testing.assert_close(dx, expected + initial)
         torch.testing.assert_close(db, expected.view(2, 32).sum(0) + bias_initial)
         torch.testing.assert_close(seed, torch.ones_like(seed))
-
-    with pytest.raises(ValueError, match="disjoint"):
-        overwrite[(2,)](Duplicated(x, x), 32, Duplicated(bias, db), DuplicatedNoNeed.from_seed(seed))
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
@@ -917,13 +910,6 @@ def test_reverse_triangular_reduction(fresh_triton_cache, folded):
         assert ("tt.get_num_programs" in compiled.asm["ttir"]) == borrow
         torch.testing.assert_close(dx, expected.flatten().half())
         torch.testing.assert_close(seed, dy if borrow else torch.zeros_like(seed))
-
-    # Each program now writes its entire tile, so the caller can use empty storage.
-    fresh = autodiff(prefix, overwrite_grad_args="x")
-    dx = torch.empty_like(x)
-    compiled = fresh[(8,)](Duplicated(x, dx), DuplicatedNoNeed.from_seed(dy), FOLDED=folded)
-    assert dict(compiled.metadata.vtc_written_elements) == {1: x.numel()}
-    torch.testing.assert_close(dx, (expected - 1).flatten().half())
 
 
 @pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
