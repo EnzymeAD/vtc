@@ -3,6 +3,28 @@
 vtc differentiates Triton kernels at the MLIR level with Enzyme. It exposes
 `vtc.fwddiff(kernel)` for forward mode and `vtc.autodiff(kernel)` for combined
 reverse mode. Both take the same launch grid as the original Triton kernel.
+
+## Try VTC with your coding agent
+
+From your own project, give your agent the path to this checkout or an
+extracted VTC wheel bundle and paste this request. Replace the path and
+operator name.
+
+> Read /path/to/vtc/skills/use-vtc/SKILL.md. Check my environment and set up
+> VTC for this project. Use it for the backward of my `rms_norm` launcher.
+> Keep the forward and compare outputs and gradients against the original.
+
+For setup alone, ask the agent to stop after `python scripts/check.py`.
+The check uses Python’s `packaging` library to verify versions, then
+runs a CUDA square kernel, backward and a forward derivative.
+It makes no package changes. For repeated use, copy the
+[use-vtc directory](skills/use-vtc) into your project's `.agents/skills/`
+(Codex) or `.claude/skills/` (Claude Code). Keep the checkout or bundle path available.
+
+[Install manually](#install) · [PyTorch example](examples/torch_square.py) · [Raw launches](docs/autodiff.rst)
+
+## Kernel optimizations
+
 Both [default pipelines](docs/autodiff.rst#choosing-the-ad-pass-pipeline) run
 `enzyme-triton-opt` before and after differentiation.
 When a short loop accumulates a matrix only to sum its rows, the optimizer
@@ -134,7 +156,9 @@ it so PyTorch handles those operations. Pass changing kernel parameters as
 launcher inputs so backward uses their forward-time values.
 
 The [normalization example](examples/torch_normalize.py) differentiates
-`x / x.sum()`. The [square example](examples/torch_square.py) shows a callable
+a loss through `x / x.sum()` and a linear layer. The [RMSNorm example](examples/rms_norm.py)
+checks a VJP against PyTorch with two different seeds and a masked tail.
+The [square example](examples/torch_square.py) shows a callable
 grid, a VJP, and a JVP along `[1, 0, -1]`.
 
 ```sh

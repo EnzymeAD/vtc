@@ -1,0 +1,93 @@
+---
+name: use-vtc
+description: Install or diagnose EnzymeAD VTC, differentiate a Triton kernel, or replace a handwritten PyTorch backward with VTC. Use for VTC gradient checks, VJPs, JVPs and raw reverse launches.
+---
+
+# Use VTC
+
+Work in the caller's project. Identify the target launcher and the project's
+Python interpreter, VTC pin and test command. Preserve the public signature,
+forward behavior, grid and tuning. Start with one operator and keep the old
+backward available as a reference until the comparison passes.
+
+## Get a working environment
+
+Look for a supplied VTC bundle or checkout. When this skill is linked,
+resolve its real path and look two directories above the skill folder.
+The commands below run from the bundle or checkout root with the target
+interpreter. Keep the bundle path separate from the project path.
+
+- **Already installed** — check the versions and run `python scripts/check.py`
+  if available. Reuse a working installation that matches the project.
+- **Wheel bundle** — read its README for the Python, platform and CUDA stack.
+  Verify `sha256sum -c SHA256SUMS` and run
+  `python -m pip install --no-index --find-links . -r requirements.txt`
+  in a compatible environment with the other dependencies present. Use
+  `uv pip install --python /path/to/python` with the same options for uv.
+- **Source** — read the checkout's README and pyproject.toml. Prefer a
+  matching compiler wheel. With CUDA PyTorch already installed, run
+  `python -m pip install --find-links /path/to/wheels -e .`.
+  If a source build is needed, check the prerequisites and use the pinned
+  `scripts/install_enzyme.py` in that checkout. Never substitute a generic
+  enzyme-ad build or change the project's Torch/Triton pins to force a fit.
+
+If neither is available and VTC is missing, use the project's specified
+revision of EnzymeAD/vtc if accessible. Otherwise request the matching bundle
+or repository access. Avoid guessing a package from its short name.
+
+Run `python scripts/check.py` after setup. If unavailable, inspect the installed
+VTC requirements and run the project's numerical check below. If CUDA is
+unavailable, report the environment result and leave a runnable GPU test.
+An import alone cannot verify differentiation. If a first Triton launch
+fails loading the kernel binary, compare the driver and `TRITON_PTXAS_PATH`
+with the release's tested setup. Retry with a compatible assembler scoped
+to that command before editing the operator.
+
+## Choose the integration
+
+**PyTorch training** — start with a VJP on a functional launcher. Follow
+`examples/torch_square.py` in the bundle or checkout. For a kernel with
+argument order `(x, out, n, BLOCK)`, the rule looks like this:
+
+```python
+def bind(inputs, outputs, dinputs, doutputs):
+    x, = inputs
+    return (vtc.Duplicated(x, dinputs[0]),
+            vtc.Duplicated(outputs[0], doutputs[0]), x.numel(), BLOCK)
+
+@vtc.torch.autograd(grid=grid, vjp=(vtc.autodiff(kernel), bind))
+def op(x):
+    out = torch.empty_like(x)
+    kernel[grid(x)](x, out, x.numel(), BLOCK=BLOCK)
+    return out
+```
+
+The grid callable takes launcher arguments. The binder gets four tuples in
+launcher order, including scalar defaults, and returns **kernel** order.
+Keep it pure. Outputs are scratch, so use them only for metadata and binding.
+Use contiguous, real, read-only inputs on one device and fresh, fully written,
+contiguous floating outputs. Put differentiable preprocessing outside the
+decorator. The rule must cover the whole launcher. For multiple kernels,
+first identify the intermediate derivatives. One kernel's rule may cover
+only part of the function. Add `jvp=(vtc.fwddiff(kernel), bind)` for forward
+AD if the same binding is valid.
+
+**Direct Triton launches** — use `vtc.fwddiff(kernel)[grid]` for tangents
+or `vtc.autodiff(kernel)[grid]` for combined reverse. Pair active pointers
+with `vtc.Duplicated` and mark inactive pointers with `vtc.Const`. Raw
+reverse adds to input gradients. Zero them for each independent launch and
+autotuning trial. Restore output seeds too, since ordinary stores consume
+them. On versions with `zeroed_grad_args`, this is a promise about the
+buffers you already cleared. Omit it for accumulation. Check
+`docs/autodiff.rst` at the installed revision before reusing forward outputs,
+omitting buffers or changing numerical options.
+
+## Verify the requested operator
+
+Compare outputs and each requested derivative to the original or a PyTorch
+reference with the same inputs. Use a nonuniform upstream gradient, then
+a zero one to catch stale contributions. Include a size with a masked tail
+when applicable. See `examples/rms_norm.py` for a complete comparison.
+Use project tolerances and report the exact reproducer,
+versions, devices and any untested paths. If results disagree, reduce to
+one fixed launch before attributing the problem to the compiler.

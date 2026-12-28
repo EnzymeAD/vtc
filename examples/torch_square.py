@@ -48,6 +48,8 @@ if __name__ == "__main__":
     y = square(x)
     y.sum().backward()
     assert x.grad is not None
+    torch.testing.assert_close(y, x.square())
+    torch.testing.assert_close(x.grad, 2 * x)
     direction = x.new_tensor([1., 0., -1.])
     tangent = torch.func.jvp(square, (x,), (direction,))[1]
     torch.testing.assert_close(tangent, 2 * x * direction)
