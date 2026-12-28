@@ -31,9 +31,7 @@ the primal result. With a CUDA PyTorch cotangent, pass
 When the forward has already filled a disjoint write-only output, use
 `vtc.SavedOutput(output, seed)` for an active result or
 `vtc.SavedOutput(output)` for a passive one. The direct reverse launch
-preserves the saved output and seed, without a tape. This feature requires
-an [Enzyme-JAX build with saved-output support](https://github.com/EnzymeAD/Enzyme-JAX/commit/2f74573eb).
-The compiler pinned by VTC dev24 predates that support.
+preserves the saved output and seed, without a tape.
 If you initialize dQ, dK and dV to zero before every launch, use
 `vtc.autodiff(kernel, zeroed_grad_args=("q", "k", "v"))` with the kernel's
 input names. When one program owns a gradient tile, the first write can
@@ -52,7 +50,7 @@ default in both modes.
 VTC requires the Triton-enabled `enzyme-ad` wheel pinned in
 [`pyproject.toml`](pyproject.toml). To build it, activate your Python
 environment and run these commands from the VTC checkout. Git, Bazel and
-the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/f398dc7d3c1a10a1ba0c4ee79983801a9c410558/README.md#building-from-source)
+the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/cadc925f8ae18957118463358f2b0f832de2e6d4/README.md#building-from-source)
 must already be installed.
 
 ```sh
@@ -73,9 +71,10 @@ If you have the matching compiler wheel, skip the build and run
 
 ### Build the compiler from Git
 
-The [installer](scripts/install_enzyme.py) shallow-clones
-[`vim/triton-ad-wheel` at `f398dc7d3`](https://github.com/EnzymeAD/Enzyme-JAX/commit/f398dc7d3c1a10a1ba0c4ee79983801a9c410558),
-which pins Enzyme [`16be4e193`](https://github.com/EnzymeAD/Enzyme/commit/16be4e193fb3d9b3d6baa15cbf7d44a95b23124d).
+The [installer](scripts/install_enzyme.py) uses the
+[wheel build at `cadc925f8`](https://github.com/EnzymeAD/Enzyme-JAX/commit/cadc925f8ae18957118463358f2b0f832de2e6d4)
+from [`vim/triton-ad-wheel` at `95b1cb154`](https://github.com/EnzymeAD/Enzyme-JAX/commit/95b1cb1541ce96a04b5229c6603da570ac422f09),
+which pins Enzyme [`76e03ccad`](https://github.com/EnzymeAD/Enzyme/commit/76e03ccad30e0267f1614cddf00335637949e6d0).
 It builds `//:wheel` for the running Python and installs the wheel into
 that same environment. The checkout is cached under `$XDG_CACHE_HOME/vtc`
 (default `~/.cache/vtc`). Use `--source-dir PATH` to reuse a clean checkout

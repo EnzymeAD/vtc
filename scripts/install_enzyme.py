@@ -11,8 +11,8 @@ import tomllib
 
 
 REPOSITORY = "https://github.com/EnzymeAD/Enzyme-JAX.git"
-BRANCH = "vim/triton-ad-wheel"
-REVISION = "f398dc7d3c1a10a1ba0c4ee79983801a9c410558"
+WHEEL_TAG = "vtc/wheel/0.0.10+vtc.95b1cb154.76e03ccad"
+REVISION = "cadc925f8ae18957118463358f2b0f832de2e6d4"
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -22,12 +22,8 @@ def checkout(source):
 
     if not source.exists():
         source.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "clone", "--depth", "1", "--branch", BRANCH, "--no-tags",
+        subprocess.run(["git", "clone", "--depth", "1", "--branch", WHEEL_TAG, "--no-tags",
                         REPOSITORY, source], check=True)
-        # The staging branch can advance independently of VTC's wheel pin.
-        if git("rev-parse", "HEAD") != REVISION:
-            git("fetch", "--depth", "1", "origin", REVISION)
-            git("checkout", "--detach", REVISION)
 
     if not (source / ".git").exists() or git("rev-parse", "HEAD") != REVISION or git("status", "--porcelain"):
         raise SystemExit(f"Expected a clean checkout of {REVISION} at {source}. "
