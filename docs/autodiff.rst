@@ -186,11 +186,52 @@ checks alignment and disjoint storage, including other seeds. Otherwise
 VTC uses a private copy. The caller's cotangent stays intact in either
 case. Ordinary non-atomic output stores must be race-free across the grid.
 
+If you have already run the forward kernel, the direct reverse launcher
+can use its existing outputs. For example, suppose a kernel writes a
+loss and an auxiliary normalizer, and only the loss receives a gradient.
+
+.. code-block:: python
+
+   kernel[grid](x, loss, normalizer, BLOCK=128)
+   dx = torch.empty_like(x)
+   reverse = vtc.autodiff(kernel, fast_math=True, overwrite_grad_args=("x",))
+   reverse[grid](
+       vtc.Duplicated(x, dx),
+       vtc.SavedOutput(loss, dloss),
+       vtc.SavedOutput(normalizer),
+       BLOCK=128,
+   )
+
+``SavedOutput(y, dy)`` propagates the incoming cotangent of an active
+output. ``SavedOutput(y)`` declares a passive output. Both preserve the
+existing value of ``y``. The active form also preserves ``dy``. You can
+mix either form with ordinary annotations on the same launch. Use
+``DuplicatedNoNeed.from_seed(dy)`` if you have no value for ``y``.
+
+This is a tape-free form of split reverse. The launcher uses the default
+combined reverse pipeline and removes stores to the declared outputs
+after differentiation. A single unmasked writer can supply the exact
+stored value to the derivative. Other required values are recomputed.
+For instance a rounded BF16 output cannot replace an FP32 intermediate.
+With ``fast_math=True``, a matching guarded FP32 log-sum-exp can replace
+the row maximum as the normalization shift. VTC still sums the shifted
+exponentials because the stored log-sum-exp can be rounded. No new
+forward return, tape argument or cache policy is required.
+
+The caller is responsible for matching the inputs, specialization, grid
+and output contents of the forward. VTC cannot check for stale values.
+Use separate CUDA PyTorch storage for each saved output and seed. Active
+pairs must be contiguous with matching shape and dtype. A saved argument
+must be a write-only output of the primal. In-place updates, reads and
+pointer escapes are unsupported. Use the direct launcher for this API.
+``vtc.torch.autograd`` supplies output placeholders to its reverse binder.
+
 On CUDA, VTC checks PyTorch gradient buffers for disjoint storage before
 specializing the post-AD ``enzyme-triton-opt`` pass. For a tuple grid, VTC
-supplies upper bounds on all three program axes. With ``zeroed_grad_args``
-or ``overwrite_grad_args``, VTC resolves callable grids before specialization.
-The latter specializes on the exact grid to check which elements are written.
+supplies upper bounds on all three program axes. With ``zeroed_grad_args``,
+``overwrite_grad_args`` or ``SavedOutput``, VTC resolves callable grids before
+specialization. With ``overwrite_grad_args``, VTC specializes on the exact
+grid to check which elements are written.
 For dense rows with a runtime stride it can supply the exact row width and column tile
 count. VTC also specializes on exact runtime i32 arguments matching
 multidimensional gradient shapes. These facts let the compiler reason

@@ -10,12 +10,21 @@ import torch
 from triton.runtime.autotuner import Heuristics
 
 from ._autodiff import (
-    Const, Duplicated, DuplicatedNoNeed, _AutodiffKernel, _InferredOutput, _RequiredPrimal, _REVERSE_MODE,
-    _ZeroedInput,
+    Const, Duplicated, DuplicatedNoNeed, SavedOutput, _AutodiffKernel, _InferredOutput, _RequiredPrimal,
+    _REVERSE_MODE, _ZeroedInput,
 )
 
 
 _op_ids = count()
+
+
+def _bind_placeholders(bind_args, inputs, outputs, dinputs, doutputs):
+    # autograd retains inputs and metadata only. The output placeholders
+    # provided to a VJP have never been filled by a forward launch.
+    args = tuple(bind_args(inputs, outputs, dinputs, doutputs))
+    if any(isinstance(arg, SavedOutput) for arg in args):
+        raise TypeError("SavedOutput requires a direct VTC launch with real forward outputs")
+    return args
 
 
 def _bind_unused_outputs(kernel, bind_args, inputs, dinputs, doutputs):
@@ -35,7 +44,7 @@ def _bind_unused_outputs(kernel, bind_args, inputs, dinputs, doutputs):
     # A raw Duplicated argument can instead carry a prior contribution.
     fresh = {id(dx): x for x, dx in zip(inputs, dinputs) if dx is not None}
     args = []
-    for arg in bind_args(inputs, outputs, dinputs, doutputs):
+    for arg in _bind_placeholders(bind_args, inputs, outputs, dinputs, doutputs):
         if type(arg) in (Duplicated, DuplicatedNoNeed) and id(arg.val) in pending:
             if arg.dval is not pending.pop(id(arg.val)):
                 return None
@@ -117,7 +126,7 @@ def autograd(launcher=None, *, grid: Iterable[int] | Callable[..., Iterable[int]
                         pass
                 doutputs = tuple(dy.clone(memory_format=torch.contiguous_format) for dy in ys)
             outputs = tuple(torch.empty_like(y, memory_format=torch.contiguous_format) for y in ys)
-            args = bind_args(tuple(inputs), outputs, tuple(dinputs), doutputs)
+            args = _bind_placeholders(bind_args, tuple(inputs), outputs, tuple(dinputs), doutputs)
             kernel[tuple(grid)](*args)
         return list(doutputs) if forward_mode else grads
 

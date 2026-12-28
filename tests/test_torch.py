@@ -58,7 +58,8 @@ def test_torch_vjp_output_binding(monkeypatch, case):
     sizes = []
 
     def run(*args, grid, warmup, **kwargs):
-        _, _, bound, flat, borrowed, activity = diff._flatten_args(args, kwargs)
+        _, _, bound, flat, borrowed, saved, activity = diff._flatten_args(args, kwargs)
+        assert not saved
         output, seed = flat["out"]
         x, dx = flat["x"]
         assert flat["n"] == (x.numel(),)

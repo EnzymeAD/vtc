@@ -25,6 +25,12 @@ Use `vtc.DuplicatedNoNeed(output, seed)` for a disjoint, write-only output
 when you need only the gradients. Use `vtc.Duplicated(output, seed)` to keep
 the primal result. With a CUDA PyTorch cotangent, pass
 `vtc.DuplicatedNoNeed.from_seed(seed)` to omit the output and preserve the seed.
+When the forward has already filled a disjoint write-only output, use
+`vtc.SavedOutput(output, seed)` for an active result or
+`vtc.SavedOutput(output)` for a passive one. The direct reverse launch
+preserves the saved output and seed, without a tape. This feature requires
+an [Enzyme-JAX build with saved-output support](https://github.com/EnzymeAD/Enzyme-JAX/commit/2f74573eb).
+The compiler pinned by VTC dev24 predates that support.
 If you initialize dQ, dK and dV to zero before every launch, use
 `vtc.autodiff(kernel, zeroed_grad_args=("q", "k", "v"))` with the kernel's
 input names. When one program owns a gradient tile, the first write can

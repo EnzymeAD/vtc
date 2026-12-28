@@ -15,6 +15,7 @@ from vtc._autodiff import (
     Const,
     Duplicated,
     DuplicatedNoNeed,
+    SavedOutput,
     _AutodiffKernel,
     _DiffSpec,
     _GradientGrid,
@@ -52,6 +53,7 @@ def test_public_api():
     assert vtc.Const is Const
     assert vtc.Duplicated is Duplicated
     assert vtc.DuplicatedNoNeed is DuplicatedNoNeed
+    assert vtc.SavedOutput is SavedOutput
 
 
 @pytest.mark.parametrize("decorate, expected_mode, tensor_shape", [
@@ -273,13 +275,13 @@ def test_autodiff_mode_and_arguments(mode):
     diff = autodiff(kernel, mode=mode)
     assert diff.primal is kernel
     assert diff._mode == mode
-    args, kwargs, bound, flat, seeds, activities = diff._flatten_args(
+    args, kwargs, bound, flat, seeds, saved, activities = diff._flatten_args(
         (Duplicated(x, dx), ), {"scale": Const(2.0), "output": Duplicated(output, seed), "BLOCK": 128, "num_warps": 4})
     assert args == (x, 2.0, output, 128)
     assert kwargs == {"num_warps": 4}
     assert bound == {"x": x, "scale": 2.0, "output": output, "BLOCK": 128}
     assert flat == {"x": (x, dx), "scale": (2.0, ), "output": (output, seed), "BLOCK": (128, )}
-    assert seeds == ()
+    assert seeds == saved == ()
     assert activities == ("enzyme_dup", "enzyme_const", "enzyme_dup", "enzyme_const")
 
 
@@ -290,7 +292,7 @@ def test_duplicated_no_need_is_reverse_only():
 
     output, seed = object(), object()
     arg = DuplicatedNoNeed(output, seed)
-    _, _, _, flat, _, activities = autodiff(kernel)._flatten_args((), {"out": arg})
+    _, _, _, flat, _, _, activities = autodiff(kernel)._flatten_args((), {"out": arg})
     assert flat == {"out": (output, seed)}
     assert activities == ("enzyme_dupnoneed",)
     for activity in ("dupnoneed", "duplicatednoneed", "enzyme_dupnoneed"):
@@ -304,6 +306,164 @@ def test_duplicated_no_need_is_reverse_only():
         fwddiff(kernel, arg_activities=("dupnoneed",))
     with pytest.raises(ValueError, match="cannot also be listed"):
         autodiff(kernel, readonly_args="out")._flatten_args((arg,), {})
+
+
+def test_saved_output_contract():
+    @triton.jit
+    def kernel(output):
+        pass
+
+    y, dy = torch.empty(8), torch.empty(8)
+    active, passive = SavedOutput(y, dy), SavedOutput(y)
+    for arg, activity in ((active, "enzyme_dup"), (passive, "enzyme_const")):
+        _, _, _, flat, seeds, saved, activities = autodiff(kernel)._flatten_args((), {"output": arg})
+        assert saved == ("output",)
+        assert activities == (activity,)
+        assert seeds == (("output",) if arg is active else ())
+        assert flat["output"] == ((y, dy) if arg is active else (y,))
+    with pytest.raises(TypeError, match="default reverse"):
+        fwddiff(kernel)._flatten_args((active,), {})
+    with pytest.raises(TypeError, match="default reverse"):
+        autodiff(kernel, pass_pipeline="enzyme-wrap{...}")._flatten_args((passive,), {})
+    for opt in ("readonly_args", "zeroed_grad_args", "overwrite_grad_args"):
+        with pytest.raises(ValueError, match="cannot also be an input"):
+            autodiff(kernel, **{opt: ("output",)})._flatten_args((active,), {})
+    with pytest.raises(TypeError, match="Conflicting activity"):
+        autodiff(kernel, arg_activities=("dupnoneed",))._flatten_args((active,), {})
+    with pytest.raises(TypeError, match="requires a tensor"):
+        autodiff(kernel)._flatten_args((SavedOutput(1),), {})
+    for seed in (dy.double(), dy[:4], torch.empty(16)[::2]):
+        with pytest.raises(ValueError, match="matching contiguous"):
+            autodiff(kernel)._flatten_args((SavedOutput(y, seed),), {})
+
+    # The PyTorch helper gives the binder placeholders, not saved forward results.
+    with pytest.raises(TypeError, match="real forward outputs"):
+        vtc.torch._bind_placeholders(lambda x, ys, dx, dys: (SavedOutput(ys[0], dys[0]),), (), (y,), (), (dy,))
+
+
+def test_saved_output_specialization():
+    spec = _DiffSpec("ReverseModeCombined", ("x", "stride", "out", "lse"),
+                     ("enzyme_dup", "enzyme_const", "enzyme_dup", "enzyme_const"),
+                     ("x", "out", "lse"), "test", None, False)
+    saved = replace(spec, opt=_TritonOpt(saved_outputs=("out", "lse"), noalias_args=(2, 4)))
+    assert saved.output_args() == {2: "out", 4: "lse"}
+    assert _pipeline_cache_key(spec) != _pipeline_cache_key(saved)
+    pipeline = saved.pipeline("backward", ("*fp32",) * 3, ("enzyme_dup", "enzyme_dup", "enzyme_const"))
+    assert "saved-output-args=2,4" in pipeline.split("enzyme-wrap")[1]
+    assert "reuse-saved-lse" not in pipeline
+    fast = replace(saved, opt=replace(saved.opt, fast_math=True))
+    pipeline = fast.pipeline("backward", ("*fp32",) * 3, ("enzyme_dup", "enzyme_dup", "enzyme_const"))
+    assert "reuse-saved-lse=true" in pipeline
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("active", [False, True])
+def test_reuse_saved_output(active, fresh_triton_cache):
+    @triton.jit
+    def kernel(x, y, z, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        e = tl.exp(tl.load(x + i))
+        tl.store(y + i, e)
+        tl.store(z + i, e * e)
+
+    x = torch.linspace(-2, 2, 256, device="cuda")
+    y, z, dx = [torch.empty_like(x) for _ in range(3)]
+    kernel[(4,)](x, y, z, BLOCK=64)
+    dy = torch.randn_like(y)
+    dz = torch.randn_like(z)
+    before = [v.clone() for v in (y, dy, dz)]
+    reverse = autodiff(kernel, fast_math=True, overwrite_grad_args=("x",))
+    args = (Duplicated(x, dx), SavedOutput(y, dy if active else None), DuplicatedNoNeed.from_seed(dz))
+    for _ in range(2):
+        k = reverse[lambda meta: (256 // meta["BLOCK"],)](*args, BLOCK=64)
+        assert "math.exp" not in k.asm["ttir"]
+        assert k.asm["ttir"].count("tt.store ") == 1
+        assert not getattr(k.metadata, "global_scratch_size", 0)
+        for a, b in zip((y, dy, dz), before, strict=True):
+            assert torch.equal(a, b)
+        torch.testing.assert_close(dx, x.exp() * ((dy if active else 0) + 2 * x.exp() * dz))
+
+    for alias in (SavedOutput(x), SavedOutput(y, dx), SavedOutput(y, y)):
+        with pytest.raises(ValueError, match="disjoint"):
+            reverse[(4,)](args[0], alias, args[2], BLOCK=64)
+    # The ordinary specialization must still materialize y after a cache hit.
+    y.zero_()
+    reverse[(4,)](args[0], Duplicated(y, dy) if active else Const(y), args[2], BLOCK=64)
+    torch.testing.assert_close(y, x.exp())
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+def test_mixed_saved_outputs(fresh_triton_cache):
+    @triton.jit
+    def kernel(x, e, y, z, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        value = tl.load(x + i)
+        term = tl.exp(value)
+        tl.store(e + i, term)
+        tl.store(y + i, value * value)
+        tl.store(z + i, term * value)
+
+    x = torch.linspace(-1, 1, 256, device="cuda")
+    e, y, z, dx = [torch.empty_like(x) for _ in range(4)]
+    kernel[(4,)](x, e, y, z, BLOCK=64)
+    dy, dz = torch.randn_like(x), torch.randn_like(x)
+    before = [t.clone() for t in (e, y, dy, dz)]
+    k = autodiff(kernel, fast_math=True, overwrite_grad_args=("x",))[(4,)](
+        Duplicated(x, dx), SavedOutput(e), SavedOutput(y, dy), DuplicatedNoNeed.from_seed(dz), BLOCK=64)
+    assert "math.exp" not in k.asm["ttir"]
+    assert k.asm["ttir"].count("tt.store ") == 1
+    torch.testing.assert_close(dx, dy * (x + x) + dz * x.exp() * (1 + x))
+    for t, original in zip((e, y, dy, dz), before, strict=True):
+        assert torch.equal(t, original)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+def test_saved_output_normalization(fresh_triton_cache):
+    @triton.jit
+    def normalizer(x, y):
+        row = tl.program_id(0)
+        values = tl.load(x + row * 128 + tl.arange(0, 128))
+        m = tl.max(values, 0)
+        empty = m == -float("inf")
+        shift = tl.where(empty, 0., m)
+        denom = tl.where(empty, 1., tl.sum(tl.exp(values - shift), 0))
+        tl.store(y + row, tl.where(empty, -float("inf"), tl.log(denom) + m))
+
+    x = torch.randn((4, 128), device="cuda")
+    x[1:, :] = -float("inf")
+    x[1, :2], x[2, :2] = 1.e8, -1.e8
+    y = torch.empty(4, device="cuda")
+    dy = torch.tensor([0.5, 1., -1., 2.], device="cuda")
+    normalizer[(4,)](x, y)
+    expected = torch.zeros_like(x)
+    expected[:3] = (dy[:3, None] * x[:3].double().softmax(1)).float()
+    saved, incoming = y.clone(), dy.clone()
+    dx = torch.empty_like(x)
+    reverse = autodiff(normalizer, fast_math=True, overwrite_grad_args=("x",))
+    k = reverse[(4,)](Duplicated(x, dx), SavedOutput(y, dy))
+    assert k.asm["ttir"].count('"tt.reduce"') == 1
+    assert "arith.maxnumf" not in k.asm["ttir"]
+    torch.testing.assert_close(dx, expected)
+    assert torch.equal(y, saved) and torch.equal(dy, incoming)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+def test_saved_output_rejects_inplace(fresh_triton_cache):
+    @triton.jit
+    def update(x, y):
+        i = tl.arange(0, 64)
+        tl.store(y + i, tl.load(y + i) + tl.load(x + i))
+
+    x = torch.randn(64, device="cuda")
+    y = torch.randn_like(x)
+    original = y.clone()
+    with pytest.raises(RuntimeError, match="write-only saved output"):
+        autodiff(update)[(1,)](Duplicated(x, torch.zeros_like(x)), SavedOutput(y, torch.ones_like(y)))
+    assert torch.equal(y, original)
 
 
 @pytest.mark.parametrize("output_activity", ["enzyme_dup", "enzyme_dupnoneed"])

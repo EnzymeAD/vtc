@@ -60,6 +60,19 @@ class DuplicatedNoNeed(Duplicated):
 
 
 @dataclass(frozen=True)
+class SavedOutput:
+    """A write-only output already computed by the caller for this launch.
+
+    Pass the existing primal alone for a passive output or supply its incoming
+    cotangent as `dval`. Reverse preserves both tensors. No tape is produced.
+    The caller must keep inputs, specialization and output values consistent.
+    """
+
+    val: Any
+    dval: Any = None
+
+
+@dataclass(frozen=True)
 class _ZeroedInput(Duplicated):
     """A direct input paired with its new zeroed gradient by the torch binder."""
 
@@ -103,6 +116,7 @@ class _TritonOpt:
     zeroed_grad_args: tuple[str, ...] = ()
     overwrite_grad_args: tuple[str, ...] = ()
     noalias_args: tuple[int, ...] = ()
+    saved_outputs: tuple[str, ...] = ()
     gradient_rows: _GradientRows | None = None
     gradient_grid: _GradientGrid | None = None
     num_stages: int = 0
@@ -129,6 +143,10 @@ class _TritonOpt:
             options.append(f"readonly-args={','.join(pointers[name] for name in self.readonly_args)}")
         if self.noalias_args:
             options.append(f"noalias-args={','.join(map(str, self.noalias_args))}")
+        if self.saved_outputs:
+            options.append(f"saved-output-args={','.join(pointers[name] for name in self.saved_outputs)}")
+            if self.fast_math:
+                options.append("reuse-saved-lse=true")
         rows, grid = self.gradient_rows, self.gradient_grid
         if grid:
             options.append(f"gradient-args={','.join(map(str, grid.args))}")
@@ -169,16 +187,16 @@ class _DiffSpec:
     strong_zero: bool = False
     dead_shadow_args: tuple[int, ...] = ()
 
-    def no_need_args(self) -> dict[int, str]:
+    def output_args(self) -> dict[int, str]:
         """Map derivative ABI positions to primal output names after specialization."""
         outputs = {}
-        if "enzyme_dupnoneed" not in self.arg_activities:
+        if "enzyme_dupnoneed" not in self.arg_activities and not self.opt.saved_outputs:
             return outputs
         index = 0
         for name, activity in zip(self.arg_names, self.arg_activities, strict=True):
             if name not in self.runtime_arg_names:
                 continue
-            if activity == "enzyme_dupnoneed":
+            if activity == "enzyme_dupnoneed" or name in self.opt.saved_outputs:
                 outputs[index] = name
             index += 1 if activity == "enzyme_const" else 2
         return outputs
@@ -423,6 +441,9 @@ def _run_enzyme(mod, spec: _DiffSpec):
     except ValueError as exc:
         # Enzyme-JAX also wraps pass diagnostics in a generic parse error.
         detail = str(exc).split("Pipeline failed:", 1)[-1].strip()
+        if spec.opt.saved_outputs and ("no such option saved-output-args" in detail
+                                       or "no such option reuse-saved-lse" in detail):
+            detail += "\nSavedOutput requires an Enzyme-JAX build with Triton saved-output support."
         if spec.pass_pipeline is None and "does not refer to a registered pass" in detail:
             detail += ("\nInstall VTC's pinned Enzyme-JAX wheel by running "
                        "'python scripts/install_enzyme.py' from the VTC checkout.")
@@ -464,7 +485,7 @@ class _PipelineStagesHook(Protocol):
 
 def _record_output_uses(mod, spec: _DiffSpec, metadata) -> None:
     """Cache proofs for the final derivative, including on disk cache hits."""
-    outputs = spec.no_need_args()
+    outputs = spec.output_args()
     if not outputs and not spec.opt.overwrite_grad_args:
         return
     fn = mod.get_function(mod.get_entry_func_name())
@@ -478,7 +499,10 @@ def _record_output_uses(mod, spec: _DiffSpec, metadata) -> None:
         ]
     if not outputs:
         return
-    unused = {fn.args(index).id(): name for index, name in outputs.items()}
+    unused, saved = {}, {}
+    for i, name in outputs.items():
+        target = saved if name in spec.opt.saved_outputs else unused
+        target[fn.args(i).id()] = name
     candidates = {spec.runtime_arg_names[i] for i in spec.dead_shadow_args}
     readonly = {fn.args(i + 1).id(): name for i, name in outputs.items() if name in candidates}
     parents = {}
@@ -488,7 +512,7 @@ def _record_output_uses(mod, spec: _DiffSpec, metadata) -> None:
         for i in range(op.get_num_operands()):
             ptr = op.get_operand(i).id()
             unused.pop(ptr, None)
-            if not readonly or (i == 0 and op.get_name() == "tt.load"):
+            if not (readonly or saved) or (i == 0 and op.get_name() == "tt.load"):
                 continue
             if i == 0 and op.get_name() in {
                     "tt.addptr", "tt.splat", "tt.broadcast", "tt.expand_dims", "tt.trans", "tt.reshape"}:
@@ -502,6 +526,8 @@ def _record_output_uses(mod, spec: _DiffSpec, metadata) -> None:
     for ptr in unsafe:
         while ptr in parents:
             ptr = parents[ptr]
+        if ptr in saved:
+            raise RuntimeError(f"SavedOutput {saved[ptr]!r} is not read-only in the derivative")
         readonly.pop(ptr, None)
     metadata["vtc_unused_outputs"] = list(unused.values())
     metadata["vtc_readonly_seeds"] = list(readonly.values())
@@ -740,7 +766,7 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
     # Preserve the runtime row proof even when another gradient uses a
     # different layout. Reuse the row-only specialization when sufficient.
     rows = _gradient_rows(grid, positions, flat_args, zeroed, tuple(fresh))
-    if rows and rows.zeroed_args == args and not opt.overwrite_grad_args:
+    if rows and rows.zeroed_args == args and not opt.overwrite_grad_args and not opt.saved_outputs:
         return replace(opt, gradient_rows=rows)
 
     # An upper bound suffices for uniqueness. Coverage requires the exact grid.
@@ -832,8 +858,8 @@ class _AutodiffKernel:
         self,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
-    ) -> tuple[tuple[Any, ...], dict[str, Any], dict[str, Any], dict[str, tuple[Any, ...]], tuple[str, ...], tuple[
-            str, ...]]:
+    ) -> tuple[tuple[Any, ...], dict[str, Any], dict[str, Any], dict[str, tuple[Any, ...]], tuple[str, ...],
+               tuple[str, ...], tuple[str, ...]]:
         if self._configured_arg_activities is not None and len(self._configured_arg_activities) != len(args):
             raise TypeError(
                 f"Expected {len(self._configured_arg_activities)} runtime arguments for configured autodiff "
@@ -849,12 +875,34 @@ class _AutodiffKernel:
         flat_args_by_name = {}
         primal_bound_args = {}
         seed_names = []
+        saved_names = []
         activities = []
         for idx, name in enumerate(arg_names):
             arg = bound.arguments[name]
             configured = None
             if self._configured_arg_activities is not None and idx < len(args):
                 configured = self._configured_arg_activities[idx]
+            if isinstance(arg, SavedOutput):
+                if self._mode != _REVERSE_MODE or self._pass_pipeline is not None:
+                    raise TypeError("SavedOutput requires the default reverse pipeline")
+                if (name in self._opt.readonly_args or name in self._opt.zeroed_grad_args
+                        or name in self._opt.overwrite_grad_args):
+                    raise ValueError(f"SavedOutput {name!r} cannot also be an input")
+                activity = "enzyme_const" if arg.dval is None else "enzyme_dup"
+                if configured is not None and configured != activity:
+                    raise TypeError(f"Conflicting activity for SavedOutput {name!r}")
+                if not hasattr(arg.val, "data_ptr"):
+                    raise TypeError(f"SavedOutput {name!r} requires a tensor")
+                saved_names.append(name)
+                if arg.dval is None:
+                    arg = Const(arg.val)
+                else:
+                    output, seed = arg.val, arg.dval
+                    if (not hasattr(seed, "data_ptr") or output.dtype != seed.dtype or output.shape != seed.shape
+                            or output.device != seed.device or not output.is_contiguous() or not seed.is_contiguous()):
+                        raise ValueError(f"SavedOutput {name!r} requires matching contiguous tensors")
+                    seed_names.append(name)
+                    arg = Duplicated(output, seed)
             compile_arg, flat_args, activity = _flatten_arg(arg, configured)
             if name in self._opt.zeroed_grad_args and activity != "enzyme_dup":
                 raise TypeError(f"zeroed_grad_args requires a Duplicated input, got {name!r}")
@@ -873,7 +921,8 @@ class _AutodiffKernel:
             flat_args_by_name[name] = flat_args
             activities.append(activity)
         compile_kwargs.update(bound.kwargs)
-        return bound.args, compile_kwargs, primal_bound_args, flat_args_by_name, tuple(seed_names), tuple(activities)
+        return (bound.args, compile_kwargs, primal_bound_args, flat_args_by_name, tuple(seed_names), tuple(saved_names),
+                tuple(activities))
 
     @staticmethod
     def _patch_launcher_signature(
@@ -909,8 +958,8 @@ class _AutodiffKernel:
 
         _load_enzyme()
         arg_names = tuple(self._kernel.arg_names)
-        compile_args, compile_kwargs, bound_args, flat_args_by_name, seed_names, activities = self._flatten_args(
-            args, kwargs)
+        (compile_args, compile_kwargs, bound_args, flat_args_by_name, seed_names, saved_names,
+         activities) = self._flatten_args(args, kwargs)
         device = cast(GPUDriver, driver.active).get_current_device()
         # Reuse the same binder as JITFunction.run so arguments specialized to
         # constexpr values are omitted from both Enzyme activities and launch arguments.
@@ -920,6 +969,8 @@ class _AutodiffKernel:
                                   if specialized[0] != "constexpr")
         if self._mode == _REVERSE_MODE:
             for name, activity, (ty, _) in zip(arg_names, activities, specialization, strict=True):
+                if name in saved_names and (not isinstance(ty, str) or not _is_pointer_signature_type(ty)):
+                    raise TypeError(f"SavedOutput {name!r} requires a runtime pointer")
                 if activity == "enzyme_const":
                     continue
                 if ty == "constexpr":
@@ -936,17 +987,18 @@ class _AutodiffKernel:
             tensor_shape=self._tensor_shape,
             keep_temps=self._keep_temps,
             pass_pipeline=self._pass_pipeline,
-            opt=self._opt,
+            opt=replace(self._opt, saved_outputs=saved_names),
             strong_zero=self._strong_zero,
             # Enzyme indexes primal arguments after constexpr specialization.
             dead_shadow_args=tuple(i for i, name in enumerate(runtime_arg_names) if name in seed_names),
         )
-        outputs = spec.no_need_args()
+        outputs = spec.output_args()
+        unused = {i: name for i, name in outputs.items() if name not in saved_names}
         seeds = {i + 1: name for i, name in outputs.items() if name in seed_names}
         gradients = ()
         default_reverse = self._mode == _REVERSE_MODE and self._pass_pipeline is None
         overwrite = {}
-        if (self._opt.zeroed_grad_args or self._opt.overwrite_grad_args) and callable(grid):
+        if (self._opt.zeroed_grad_args or self._opt.overwrite_grad_args or saved_names) and callable(grid):
             # Use the same launch bounds for the single-writer proof and execution.
             grid = grid(bound_args)
         if default_reverse and (type(grid) is tuple or self._opt.overwrite_grad_args):
@@ -963,7 +1015,10 @@ class _AutodiffKernel:
             indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, self._opt,
                                     gradients or seed_names)
             for index, name in outputs.items():
-                if index not in indices:
+                if name in saved_names:
+                    if index not in indices or (name in seed_names and index + 1 not in indices):
+                        raise ValueError(f"SavedOutput {name!r} requires disjoint CUDA tensor storage")
+                elif index not in indices:
                     raise _RequiredPrimal(f"DuplicatedNoNeed output {name!r} requires disjoint CUDA tensor storage")
             if gradients:
                 positions = {}
@@ -989,13 +1044,13 @@ class _AutodiffKernel:
             if default_reverse:
                 # A split reduction can reread a disjoint seed in other
                 # programs. Enzyme still rejects any visible seed clear.
-                replay = tuple(i for i in indices if i not in outputs)
+                replay = tuple(i for i in indices if i not in unused)
                 if replay:
                     spec = replace(spec, opt=replace(spec.opt, noalias_args=replay))
 
         with _autodiff_pipeline(spec):
             kernel = self._kernel.run(*compile_args, grid=grid, warmup=True, **compile_kwargs)
-        for name in outputs.values():
+        for name in unused.values():
             if name not in getattr(kernel.metadata, "vtc_unused_outputs", ()):
                 raise _RequiredPrimal(f"DuplicatedNoNeed output {name!r} is still used by the derivative")
         activity_by_name = dict(zip(arg_names, activities))
@@ -1097,10 +1152,14 @@ def autodiff(
     if you only need its gradient. The compiler omits its primal stores.
     Use ``DuplicatedNoNeed.from_seed(seed)`` to preserve a CUDA PyTorch
     cotangent and let VTC supply the unused output placeholder.
+    Use ``SavedOutput(output, seed)`` to supply an active output already
+    computed by the forward, or ``SavedOutput(output)`` for a passive one.
+    Both require disjoint write-only primal outputs and preserve their
+    values. The active form preserves the caller's seed as well.
     Initialize input gradients to zero unless you want to add to existing gradients.
     Set output gradients to the required seeds before each launch.
-    The kernel adds input gradients. Ordinary stores clear the corresponding
-    output seeds. Floating-point atomic additions preserve those seeds.
+    The kernel adds input gradients. With ``Duplicated``, ordinary stores
+    clear the corresponding output seeds. Floating-point atomic additions preserve those seeds.
     On CUDA, synchronize concurrent accesses to gradient buffers across
     launches. When one program owns a gradient tile, the default pipeline
     can replace atomic additions with ordinary updates, including across
