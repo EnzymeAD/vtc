@@ -60,19 +60,6 @@ class DuplicatedNoNeed(Duplicated):
 
 
 @dataclass(frozen=True)
-class SavedOutput:
-    """A write-only output already computed by the caller for this launch.
-
-    Pass the existing primal alone for a passive output or supply its incoming
-    cotangent as `dval`. Reverse preserves both tensors. No tape is produced.
-    The caller must keep inputs, specialization and output values consistent.
-    """
-
-    val: Any
-    dval: Any = None
-
-
-@dataclass(frozen=True)
 class _ZeroedInput(Duplicated):
     """A direct input paired with its new zeroed gradient by the torch binder."""
 
@@ -448,7 +435,7 @@ def _run_enzyme(mod, spec: _DiffSpec):
         detail = str(exc).split("Pipeline failed:", 1)[-1].strip()
         if spec.opt.saved_outputs and ("no such option saved-output-args" in detail
                                        or "no such option reuse-saved-lse" in detail):
-            detail += "\nSavedOutput requires an Enzyme-JAX build with Triton saved-output support."
+            detail += "\nsaved_output_args requires an Enzyme-JAX build with Triton saved-output support."
         if spec.pass_pipeline is None and "does not refer to a registered pass" in detail:
             detail += ("\nInstall VTC's pinned Enzyme-JAX wheel by running "
                        "'python scripts/install_enzyme.py' from the VTC checkout.")
@@ -532,7 +519,7 @@ def _record_output_uses(mod, spec: _DiffSpec, metadata) -> None:
         while ptr in parents:
             ptr = parents[ptr]
         if ptr in saved:
-            raise RuntimeError(f"SavedOutput {saved[ptr]!r} is not read-only in the derivative")
+            raise RuntimeError(f"Saved output {saved[ptr]!r} is not read-only in the derivative")
         readonly.pop(ptr, None)
     metadata["vtc_unused_outputs"] = list(unused.values())
     metadata["vtc_readonly_seeds"] = list(readonly.values())
@@ -842,6 +829,9 @@ class _AutodiffKernel:
         for name in (*inputs, *opt.saved_outputs):
             if name not in kernel.arg_names:
                 raise ValueError(f"Unknown Triton kernel argument {name!r} for EnzymeTritonOpt")
+        if opt.saved_outputs:
+            # Keep a single specialization for every ordering of the same names.
+            opt = replace(opt, saved_outputs=tuple(name for name in kernel.arg_names if name in opt.saved_outputs))
         self._opt = opt
         self._strong_zero = strong_zero
         self._pass_pipeline = pass_pipeline
@@ -869,7 +859,7 @@ class _AutodiffKernel:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> tuple[tuple[Any, ...], dict[str, Any], dict[str, Any], dict[str, tuple[Any, ...]], tuple[str, ...],
-               tuple[str, ...], tuple[str, ...]]:
+               tuple[str, ...]]:
         if self._configured_arg_activities is not None and len(self._configured_arg_activities) != len(args):
             raise TypeError(
                 f"Expected {len(self._configured_arg_activities)} runtime arguments for configured autodiff "
@@ -885,35 +875,23 @@ class _AutodiffKernel:
         flat_args_by_name = {}
         primal_bound_args = {}
         seed_names = []
-        saved_names = []
         activities = []
         for idx, name in enumerate(arg_names):
             arg = bound.arguments[name]
             configured = None
             if self._configured_arg_activities is not None and idx < len(args):
                 configured = self._configured_arg_activities[idx]
-            # A dev25 SavedOutput is a per-launch spelling of the same
-            # availability promise. Activity still comes from Const or Duplicated.
-            marker = isinstance(arg, SavedOutput)
-            if marker:
-                if self._mode != _REVERSE_MODE or self._pass_pipeline is not None:
-                    raise TypeError("SavedOutput requires the default reverse pipeline")
-                if (name in self._opt.readonly_args or name in self._opt.zeroed_grad_args
-                        or name in self._opt.overwrite_grad_args):
-                    raise ValueError(f"SavedOutput {name!r} cannot also be an input")
-                arg = Const(arg.val) if arg.dval is None else Duplicated(arg.val, arg.dval)
             compile_arg, flat_args, activity = _flatten_arg(arg, configured)
-            if marker or name in self._opt.saved_outputs:
+            if name in self._opt.saved_outputs:
                 if activity == "enzyme_dupnoneed" or (configured is not None and configured != activity):
-                    raise TypeError(f"Conflicting activity for SavedOutput {name!r}")
+                    raise TypeError(f"Conflicting activity for saved output {name!r}")
                 if not hasattr(compile_arg, "data_ptr"):
-                    raise TypeError(f"SavedOutput {name!r} requires a tensor")
-                saved_names.append(name)
+                    raise TypeError(f"Saved output {name!r} requires a tensor")
                 if activity == "enzyme_dup":
                     output, seed = flat_args
                     if (not hasattr(seed, "data_ptr") or output.dtype != seed.dtype or output.shape != seed.shape
                             or output.device != seed.device or not output.is_contiguous() or not seed.is_contiguous()):
-                        raise ValueError(f"SavedOutput {name!r} requires matching contiguous tensors")
+                        raise ValueError(f"Saved output {name!r} requires matching contiguous tensors")
                     seed_names.append(name)
             if name in self._opt.zeroed_grad_args and activity != "enzyme_dup":
                 raise TypeError(f"zeroed_grad_args requires a Duplicated input, got {name!r}")
@@ -932,8 +910,7 @@ class _AutodiffKernel:
             flat_args_by_name[name] = flat_args
             activities.append(activity)
         compile_kwargs.update(bound.kwargs)
-        return (bound.args, compile_kwargs, primal_bound_args, flat_args_by_name, tuple(seed_names), tuple(saved_names),
-                tuple(activities))
+        return bound.args, compile_kwargs, primal_bound_args, flat_args_by_name, tuple(seed_names), tuple(activities)
 
     @staticmethod
     def _patch_launcher_signature(
@@ -986,8 +963,9 @@ class _AutodiffKernel:
 
         _load_enzyme()
         arg_names = tuple(self._kernel.arg_names)
-        (compile_args, compile_kwargs, bound_args, flat_args_by_name, seed_names, saved_names,
-         activities) = self._flatten_args(args, kwargs)
+        compile_args, compile_kwargs, bound_args, flat_args_by_name, seed_names, activities = self._flatten_args(
+            args, kwargs)
+        saved_names = self._opt.saved_outputs
         device = cast(GPUDriver, driver.active).get_current_device()
         # Reuse the same binder as JITFunction.run so arguments specialized to
         # constexpr values are omitted from both Enzyme activities and launch arguments.
@@ -998,7 +976,7 @@ class _AutodiffKernel:
         if self._mode == _REVERSE_MODE:
             for name, activity, (ty, _) in zip(arg_names, activities, specialization, strict=True):
                 if name in saved_names and (not isinstance(ty, str) or not _is_pointer_signature_type(ty)):
-                    raise TypeError(f"SavedOutput {name!r} requires a runtime pointer")
+                    raise TypeError(f"Saved output {name!r} requires a runtime pointer")
                 if activity == "enzyme_const":
                     continue
                 if ty == "constexpr":
@@ -1015,7 +993,7 @@ class _AutodiffKernel:
             tensor_shape=self._tensor_shape,
             keep_temps=self._keep_temps,
             pass_pipeline=self._pass_pipeline,
-            opt=replace(self._opt, saved_outputs=saved_names),
+            opt=self._opt,
             strong_zero=self._strong_zero,
             # Enzyme indexes primal arguments after constexpr specialization.
             dead_shadow_args=tuple(i for i, name in enumerate(runtime_arg_names) if name in seed_names),
@@ -1045,7 +1023,7 @@ class _AutodiffKernel:
             for index, name in outputs.items():
                 if name in saved_names:
                     if index not in indices or (name in seed_names and index + 1 not in indices):
-                        raise ValueError(f"SavedOutput {name!r} requires disjoint CUDA tensor storage")
+                        raise ValueError(f"Saved output {name!r} requires disjoint CUDA tensor storage")
                 elif index not in indices:
                     raise _RequiredPrimal(f"DuplicatedNoNeed output {name!r} requires disjoint CUDA tensor storage")
             if gradients:
@@ -1183,10 +1161,9 @@ def autodiff(
     cotangent and let VTC supply the unused output placeholder.
     List outputs already computed by the forward in ``saved_output_args``.
     Bind each as ``Duplicated(output, seed)`` for an active result or
-    ``Const(output)`` for a passive one. ``SavedOutput(output, seed)`` and
-    ``SavedOutput(output)`` make the same promise for one launch.
-    Both require disjoint write-only primal outputs and preserve their
-    values. The active form preserves the caller's seed as well.
+    ``Const(output)`` for a passive one. Each named output must have
+    disjoint storage and be write-only in the primal. The derivative
+    preserves the saved value and any incoming seed.
     Initialize input gradients to zero unless you want to add to existing gradients.
     Set output gradients to the required seeds before each launch.
     The kernel adds input gradients. For ordinary ``Duplicated`` outputs,

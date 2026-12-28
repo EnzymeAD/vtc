@@ -213,12 +213,9 @@ derivative preserves the output and the incoming cotangent. Omit the name
 for an ordinary reverse launch. A saved value must come from a real
 output buffer, so ``DuplicatedNoNeed`` cannot supply it.
 
-The per-launch form is also supported.
-``SavedOutput(y, dy)`` propagates the incoming cotangent of an active
-output. ``SavedOutput(y)`` declares a passive output. Both preserve the
-existing value of ``y``. The active form also preserves ``dy``. You can
-mix either form with ordinary annotations on the same launch. Use
-``DuplicatedNoNeed.from_seed(dy)`` if you have no value for ``y``.
+If an output is available only on some calls, use separate reverse launchers
+with and without its name in ``saved_output_args``. For an output that has
+only a seed, use ``DuplicatedNoNeed.from_seed(dy)``.
 
 This is a tape-free form of split reverse. The launcher uses the default
 combined reverse pipeline and removes stores to the declared outputs
@@ -241,9 +238,9 @@ pointer escapes are unsupported. Use the direct launcher for this API.
 On CUDA, VTC checks PyTorch gradient buffers for disjoint storage before
 specializing the post-AD ``enzyme-triton-opt`` pass. For a tuple grid, VTC
 supplies upper bounds on all three program axes. With ``zeroed_grad_args``,
-``overwrite_grad_args``, ``saved_output_args`` or ``SavedOutput``, VTC resolves
-callable grids before specialization. With ``overwrite_grad_args``, VTC specializes on the exact
-grid to check which elements are written.
+``overwrite_grad_args`` or ``saved_output_args``, VTC resolves callable grids
+before specialization. With ``overwrite_grad_args``, VTC specializes on the
+exact grid to check which elements are written.
 For dense rows with a runtime stride it can supply the exact row width and column tile
 count. VTC also specializes on exact runtime i32 arguments matching
 multidimensional gradient shapes. These facts let the compiler reason
