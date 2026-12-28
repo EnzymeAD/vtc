@@ -506,6 +506,23 @@ To also preserve the original row accumulation order, omit
   change derivative rounding. Separate uses of the unnormalized weights
   prevent the match.
 
+  In reverse mode with CUDA gradient information, ``fast_math=True`` also
+  lets ``TensorCoreReduce`` round a loop-carried FP32 multiplicand at an
+  individual gradient dot. For example, if ``W`` is FP16, a rounded product
+  ``fp16(dot(dH, fp32(W)))`` can use ``fp16(dot(fp16(dH), W))``. The same
+  rule applies with the operands reversed or with BF16. The product still
+  accumulates in FP32. Other uses of ``dH``, including its use as a dot
+  accumulator, keep the original FP32 value. Check that the input range
+  tolerates the extra rounding.
+
+  With the same option, a rounded gradient dot can also use FP16 or BF16
+  inputs when one is promoted and then negated. For example, given FP16
+  tiles ``A`` and ``B``, the product ``dot(fp32(A), 0 - fp32(B))`` can use
+  ``dot(A, fp16(0 - fp32(B)))``. The subtraction and accumulation stay in
+  FP32. If the compiled kernel exceeds the device's shared memory limit,
+  VTC retries compilation without this negated-input rewrite and caches
+  the choice for that specialization. Only the selected kernel launches.
+
   In reverse mode, ``fast_math=True`` also enables load scheduling for recurrent
   loops when VTC can supply the CUDA grid and disjoint pointer arguments.
   For example, in ``h = exp(g[t]) * h + x[t]`` the next update depends on
