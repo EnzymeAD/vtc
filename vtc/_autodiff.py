@@ -830,11 +830,16 @@ class _AutodiffKernel:
                 raise ValueError(f"pass_pipeline must contain exactly one {_WRAP}")
             if opt != _TritonOpt():
                 raise ValueError("pass_pipeline replaces the default pipeline and cannot take EnzymeTritonOpt options")
+        if opt.saved_outputs and mode != _REVERSE_MODE:
+            raise ValueError("saved_output_args requires reverse mode")
         if mode != _REVERSE_MODE and (opt.readonly_args or opt.zeroed_grad_args or opt.overwrite_grad_args):
             raise ValueError("readonly_args, zeroed_grad_args and overwrite_grad_args require reverse mode")
         if set(opt.zeroed_grad_args).intersection(opt.overwrite_grad_args):
             raise ValueError("zeroed_grad_args and overwrite_grad_args must be disjoint")
-        for name in (*opt.readonly_args, *opt.zeroed_grad_args, *opt.overwrite_grad_args):
+        inputs = (*opt.readonly_args, *opt.zeroed_grad_args, *opt.overwrite_grad_args)
+        if set(opt.saved_outputs).intersection(inputs):
+            raise ValueError("saved_output_args cannot also be inputs")
+        for name in (*inputs, *opt.saved_outputs):
             if name not in kernel.arg_names:
                 raise ValueError(f"Unknown Triton kernel argument {name!r} for EnzymeTritonOpt")
         self._opt = opt
@@ -887,28 +892,29 @@ class _AutodiffKernel:
             configured = None
             if self._configured_arg_activities is not None and idx < len(args):
                 configured = self._configured_arg_activities[idx]
-            if isinstance(arg, SavedOutput):
+            # A dev25 SavedOutput is a per-launch spelling of the same
+            # availability promise. Activity still comes from Const or Duplicated.
+            marker = isinstance(arg, SavedOutput)
+            if marker:
                 if self._mode != _REVERSE_MODE or self._pass_pipeline is not None:
                     raise TypeError("SavedOutput requires the default reverse pipeline")
                 if (name in self._opt.readonly_args or name in self._opt.zeroed_grad_args
                         or name in self._opt.overwrite_grad_args):
                     raise ValueError(f"SavedOutput {name!r} cannot also be an input")
-                activity = "enzyme_const" if arg.dval is None else "enzyme_dup"
-                if configured is not None and configured != activity:
+                arg = Const(arg.val) if arg.dval is None else Duplicated(arg.val, arg.dval)
+            compile_arg, flat_args, activity = _flatten_arg(arg, configured)
+            if marker or name in self._opt.saved_outputs:
+                if activity == "enzyme_dupnoneed" or (configured is not None and configured != activity):
                     raise TypeError(f"Conflicting activity for SavedOutput {name!r}")
-                if not hasattr(arg.val, "data_ptr"):
+                if not hasattr(compile_arg, "data_ptr"):
                     raise TypeError(f"SavedOutput {name!r} requires a tensor")
                 saved_names.append(name)
-                if arg.dval is None:
-                    arg = Const(arg.val)
-                else:
-                    output, seed = arg.val, arg.dval
+                if activity == "enzyme_dup":
+                    output, seed = flat_args
                     if (not hasattr(seed, "data_ptr") or output.dtype != seed.dtype or output.shape != seed.shape
                             or output.device != seed.device or not output.is_contiguous() or not seed.is_contiguous()):
                         raise ValueError(f"SavedOutput {name!r} requires matching contiguous tensors")
                     seed_names.append(name)
-                    arg = Duplicated(output, seed)
-            compile_arg, flat_args, activity = _flatten_arg(arg, configured)
             if name in self._opt.zeroed_grad_args and activity != "enzyme_dup":
                 raise TypeError(f"zeroed_grad_args requires a Duplicated input, got {name!r}")
             if name in self._opt.overwrite_grad_args and activity != "enzyme_dup":
@@ -1137,6 +1143,7 @@ class _DiffOptions(_ForwardOptions, total=False):
     readonly_args: Sequence[str]
     zeroed_grad_args: Sequence[str]
     overwrite_grad_args: Sequence[str]
+    saved_output_args: Sequence[str]
 
 
 _KernelDecorator = Callable[[JITFunction[Any]], _AutodiffKernel]
@@ -1163,6 +1170,7 @@ def autodiff(
     readonly_args: Sequence[str] = (),
     zeroed_grad_args: Sequence[str] = (),
     overwrite_grad_args: Sequence[str] = (),
+    saved_output_args: Sequence[str] = (),
 ) -> _AutodiffKernel | _KernelDecorator:
     """Differentiate a kernel. The default mode is ``ReverseModeCombined``.
 
@@ -1173,14 +1181,17 @@ def autodiff(
     if you only need its gradient. The compiler omits its primal stores.
     Use ``DuplicatedNoNeed.from_seed(seed)`` to preserve a CUDA PyTorch
     cotangent and let VTC supply the unused output placeholder.
-    Use ``SavedOutput(output, seed)`` to supply an active output already
-    computed by the forward, or ``SavedOutput(output)`` for a passive one.
+    List outputs already computed by the forward in ``saved_output_args``.
+    Bind each as ``Duplicated(output, seed)`` for an active result or
+    ``Const(output)`` for a passive one. ``SavedOutput(output, seed)`` and
+    ``SavedOutput(output)`` make the same promise for one launch.
     Both require disjoint write-only primal outputs and preserve their
     values. The active form preserves the caller's seed as well.
     Initialize input gradients to zero unless you want to add to existing gradients.
     Set output gradients to the required seeds before each launch.
-    The kernel adds input gradients. With ``Duplicated``, ordinary stores
-    clear the corresponding output seeds. Floating-point atomic additions preserve those seeds.
+    The kernel adds input gradients. For ordinary ``Duplicated`` outputs,
+    stores clear the corresponding seeds unless the output is named in
+    ``saved_output_args``. Floating-point atomic additions preserve those seeds.
     On CUDA, synchronize concurrent accesses to gradient buffers across
     launches. When one program owns a gradient tile, the default pipeline
     can replace atomic additions with ordinary updates, including across
@@ -1226,7 +1237,8 @@ def autodiff(
         return (args,) if isinstance(args, str) else tuple(dict.fromkeys(args))
 
     opt = _TritonOpt(fast_math=fast_math, readonly_args=names(readonly_args),
-                     zeroed_grad_args=names(zeroed_grad_args), overwrite_grad_args=names(overwrite_grad_args))
+                     zeroed_grad_args=names(zeroed_grad_args), overwrite_grad_args=names(overwrite_grad_args),
+                     saved_outputs=names(saved_output_args))
 
     def decorator(fn: JITFunction[Any]) -> _AutodiffKernel:
         return _AutodiffKernel(

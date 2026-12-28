@@ -80,7 +80,8 @@ The derivative kernel adds input gradients to the supplied buffers.
 For fresh gradients, initialize the buffers to zero or use ``overwrite_grad_args``.
 Set each output gradient buffer to the required seed before each launch.
 An ordinary store consumes and clears the seed at the written address.
-Masked stores leave the other seed values unchanged.
+Masked stores leave the other seed values unchanged. An output named in
+``saved_output_args`` keeps both its forward value and its incoming seed.
 
 For a floating-point ``tl.atomic_add``, each participating value receives the
 destination seed. The previous destination value also contributes to the
@@ -194,14 +195,25 @@ loss and an auxiliary normalizer, and only the loss receives a gradient.
 
    kernel[grid](x, loss, normalizer, BLOCK=128)
    dx = torch.empty_like(x)
-   reverse = vtc.autodiff(kernel, fast_math=True, overwrite_grad_args=("x",))
+   reverse = vtc.autodiff(
+       kernel, fast_math=True, overwrite_grad_args=("x",),
+       saved_output_args=("loss", "normalizer"),
+   )
    reverse[grid](
        vtc.Duplicated(x, dx),
-       vtc.SavedOutput(loss, dloss),
-       vtc.SavedOutput(normalizer),
+       vtc.Duplicated(loss, dloss),
+       vtc.Const(normalizer),
        BLOCK=128,
    )
 
+Names in ``saved_output_args`` promise that the forward has already filled
+those outputs on every launch. Activity is independent. Use ``Duplicated``
+for a result with a cotangent and ``Const`` for a passive result. The
+derivative preserves the output and the incoming cotangent. Omit the name
+for an ordinary reverse launch. A saved value must come from a real
+output buffer, so ``DuplicatedNoNeed`` cannot supply it.
+
+The per-launch form is also supported.
 ``SavedOutput(y, dy)`` propagates the incoming cotangent of an active
 output. ``SavedOutput(y)`` declares a passive output. Both preserve the
 existing value of ``y``. The active form also preserves ``dy``. You can
@@ -229,8 +241,8 @@ pointer escapes are unsupported. Use the direct launcher for this API.
 On CUDA, VTC checks PyTorch gradient buffers for disjoint storage before
 specializing the post-AD ``enzyme-triton-opt`` pass. For a tuple grid, VTC
 supplies upper bounds on all three program axes. With ``zeroed_grad_args``,
-``overwrite_grad_args`` or ``SavedOutput``, VTC resolves callable grids before
-specialization. With ``overwrite_grad_args``, VTC specializes on the exact
+``overwrite_grad_args``, ``saved_output_args`` or ``SavedOutput``, VTC resolves
+callable grids before specialization. With ``overwrite_grad_args``, VTC specializes on the exact
 grid to check which elements are written.
 For dense rows with a runtime stride it can supply the exact row width and column tile
 count. VTC also specializes on exact runtime i32 arguments matching

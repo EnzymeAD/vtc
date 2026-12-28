@@ -7,7 +7,7 @@ from functools import partial, wraps
 from itertools import count
 
 import torch
-from triton.runtime.autotuner import Heuristics
+from triton.runtime.autotuner import Autotuner, Heuristics
 
 from ._autodiff import (
     Const, Duplicated, DuplicatedNoNeed, SavedOutput, _AutodiffKernel, _InferredOutput, _RequiredPrimal,
@@ -83,6 +83,16 @@ def autograd(launcher=None, *, grid: Iterable[int] | Callable[..., Iterable[int]
     """
     if launcher is None:
         return partial(autograd, grid=grid, vjp=vjp, jvp=jvp)
+
+    # The helper retains only output metadata and supplies empty buffers.
+    for rule in (vjp, jvp):
+        if rule is None:
+            continue
+        kernel, _ = rule
+        while isinstance(kernel, (Autotuner, Heuristics)):
+            kernel = kernel.fn
+        if isinstance(kernel, _AutodiffKernel) and kernel._opt.saved_outputs:
+            raise TypeError("saved_output_args requires a direct VTC launch with real forward outputs")
 
     signature = inspect.signature(launcher)
     if not callable(grid):
