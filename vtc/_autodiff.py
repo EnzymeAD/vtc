@@ -133,7 +133,7 @@ class _TritonOpt:
         if self.saved_outputs:
             options.append(f"saved-output-args={','.join(pointers[name] for name in self.saved_outputs)}")
             if self.fast_math:
-                options.append("reuse-saved-lse=true")
+                options.extend(("reuse-saved-lse=true", "reuse-saved-rsqrt=true"))
         rows, grid = self.gradient_rows, self.gradient_grid
         if grid:
             options.append(f"gradient-args={','.join(map(str, grid.args))}")
@@ -150,7 +150,7 @@ class _TritonOpt:
         if grid:
             options.append("cuda-atomic-add=true")
             if self.fast_math:
-                options.append("narrow-carried-dot-inputs=true")
+                options.extend(("narrow-carried-dot-inputs=true", "widen-gradient-sums=true"))
                 if self.narrow_negated_dot_inputs:
                     options.append("narrow-negated-dot-inputs=true")
                 if self.num_stages > 0:
@@ -441,7 +441,8 @@ def _run_enzyme(mod, spec: _DiffSpec):
         if spec.opt.saved_outputs and ("no such option saved-output-args" in detail
                                        or "no such option reuse-saved-lse" in detail):
             detail += "\nsaved_output_args requires an Enzyme-JAX build with Triton saved-output support."
-        if spec.pass_pipeline is None and "does not refer to a registered pass" in detail:
+        if spec.pass_pipeline is None and ("does not refer to a registered pass" in detail
+                                           or "no such option" in detail):
             detail += ("\nInstall VTC's pinned Enzyme-JAX wheel by running "
                        "'python scripts/install_enzyme.py' from the VTC checkout.")
         raise RuntimeError(f"Enzyme-JAX failed while differentiating Triton TTIR:\n{detail}") from exc
@@ -502,10 +503,11 @@ def _record_output_uses(mod, spec: _DiffSpec, metadata) -> None:
         for i in range(op.get_num_operands()):
             ptr = op.get_operand(i).id()
             absent.pop(ptr, None)
-            if not (readonly or saved) or (i == 0 and op.get_name() == "tt.load"):
+            if not (readonly or saved) or (i == 0 and op.get_name() in {"tt.load", "tt.descriptor_load"}):
                 continue
             if i == 0 and op.get_name() in {
-                    "tt.addptr", "tt.splat", "tt.broadcast", "tt.expand_dims", "tt.trans", "tt.reshape"}:
+                    "tt.addptr", "tt.splat", "tt.broadcast", "tt.expand_dims", "tt.trans", "tt.reshape",
+                    "tt.make_tensor_descriptor"}:
                 parents[op.get_result(0).id()] = ptr
             else:
                 unsafe.add(ptr)
@@ -1169,14 +1171,17 @@ def autodiff(
     This can change rounding independently of ``fast_math``.
     Use ``fast_math=True`` for finite softmax or log-softmax inputs to
     detach a shared maximum and differentiate matched FP32 log-softmax
-    from its normalized result. A stable FP64 sigmoid can share a reciprocal
-    with its derivative, which can change primal rounding. In reverse mode
+    from its normalized result. FP32 and FP64 tensor sigmoids can use a
+    bounded exponential. FP64 can share a reciprocal with the derivative.
+    These rewrites may change primal rounding. In reverse mode
     it can also round an FP32 loop variable to FP16 or BF16 when used as a
     gradient dot input, and recover negated FP16 or BF16 dot operands.
     The loop variable and dot accumulator stay FP32. Reverse mode can also
     schedule independent loads across iterations of eligible recurrent loops
     using Triton's ``num_stages``. These optimizations can change derivative
-    rounding.
+    rounding. With fast math, a saved FP32 reciprocal standard deviation
+    can replace its variance in the derivative. A final FP16 or BF16 sum
+    into a shared FP32 gradient buffer may accumulate in FP32.
     Reverse mode automatically reloads eligible read-only tiles from disjoint
     CUDA PyTorch tensors.
     Inputs sharing storage retain their saved tiles.

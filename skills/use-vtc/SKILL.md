@@ -80,7 +80,12 @@ autotuning trial. Restore output seeds too, since ordinary stores consume
 them. On versions with `zeroed_grad_args`, this is a promise about the
 buffers you already cleared. Omit it for accumulation. VTC automatically
 checks whether reverse mode can reload immutable inputs from disjoint
-CUDA storage. Views sharing an allocation keep their saved tiles. Check
+CUDA storage. Views sharing an allocation keep their saved tiles.
+For a write-only output without a required primal, use
+`vtc.DuplicatedNoNeed.from_seed(seed)` to preserve a CUDA tensor seed.
+VTC borrows it when safe and otherwise makes a private copy. For tensor
+descriptors, pass raw pointers to reverse mode and build descriptors in
+the Triton body with `tl.make_tensor_descriptor` before any loop. Check
 `docs/autodiff.rst` at the installed revision before reusing forward outputs,
 omitting buffers or changing numerical options.
 

@@ -155,7 +155,11 @@ storage or the caller needs the primal result.
 
 For a raw reverse launch with a CUDA PyTorch cotangent, pass
 ``vtc.DuplicatedNoNeed.from_seed(doutput)`` to preserve the seed and omit
-the primal output. VTC uses the seed's shape and dtype for binding and
+the primal output. A write-only tile stored through a descriptor built
+from an active pointer with ``tl.make_tensor_descriptor`` also qualifies.
+A single store can borrow the seed. Two assignments to the same tile
+require a private copy to consume the seed only once.
+VTC uses the seed's shape and dtype for binding and
 provides a disjoint placeholder. The derivative must leave the placeholder
 unused. VTC can borrow an aligned, read-only seed that is disjoint
 from every live derivative argument. Otherwise it uses a private copy.
@@ -227,6 +231,13 @@ With ``fast_math=True``, a matching guarded FP32 log-sum-exp can replace
 the row maximum as the normalization shift. VTC still sums the shifted
 exponentials because the stored log-sum-exp can be rounded. No new
 forward return, tape argument or cache policy is required.
+
+For normalization, an unrounded saved row mean can replace the scaled
+sum even when centering occurs before the mean store. With
+``fast_math=True``, a saved FP32 reciprocal standard deviation
+``r = rsqrt(z)`` also lets the pullback use ``r * r`` for ``1 / z``.
+This assumes finite, positive ``z`` and can change rounding. The
+derivative still reduces the incoming gradient across the row.
 
 The caller is responsible for matching the inputs, specialization, grid
 and output contents of the forward. VTC cannot check for stale values.
@@ -318,6 +329,11 @@ This option leaves primal evaluation unchanged. To keep the square root
 itself in its domain, guard its input with ``tl.where(x > 0, x, 1.0)``
 and retain the outer mask.
 
+The standard pure CUDA libdevice ``__nv_rsqrtf`` call is supported in
+both modes. With ``y = rsqrt(x)``, its derivative is ``-0.5 * y**3``.
+Use a positive input for a finite real derivative. Identically named
+functions supplied by a custom library do not acquire this rule.
+
 Loop tapes in reverse mode
 --------------------------
 
@@ -327,6 +343,13 @@ read each tile again in reverse order, avoiding a copy in global scratch.
 This optimization is called replay. If the loop transposed the tile or
 rounded it from FP32 to BF16, the reverse sweep repeats those operations
 in the same order.
+
+On targets with tensor memory acceleration, reverse mode can also replay
+tiles loaded through ``tl.make_tensor_descriptor``. Pass the ordinary
+pointer and shadow to ``Duplicated`` and build the descriptor before
+the loop. All views of that input must be read-only. Descriptors from
+the host are unsupported as active arguments. Triton may still allocate
+workspace for the descriptors themselves.
 
 On each launch and warmup, VTC checks the CUDA storage ranges of all PyTorch
 tensor arguments, including inactive pointers, gradient buffers and seeds.
@@ -519,10 +542,13 @@ views into one packed allocation, VTC keeps their saved tiles. See
   raw mass. Use ``Duplicated`` to request its tangent and keep the shift
   derivative. Rounding weights to FP16 or BF16 can change the tangent.
 
-  Both modes can share an exponential and a reciprocal between a stable
-  FP64 sigmoid and its derivative. For ``z = exp(-abs(x))``, the slope
-  is ``z / (1 + z)**2``, even when the primal rounds to one. Multiplying
-  by the reciprocal can change the rounding of the primal.
+  For a direct FP32 or FP64 tensor sigmoid, both modes can replace
+  ``1 / (1 + exp(-x))`` with a bounded exponential before differentiation.
+  This avoids an infinite intermediate for large negative inputs.
+  For ``z = exp(-abs(x))``, the slope is ``z / (1 + z)**2``, even when
+  the primal rounds to one. The exponential can serve both the value
+  and the derivative. FP64 can also share the reciprocal. These
+  transformations can change primal rounding.
 
   After forward AD, a matched RMS normalization that widens FP32
   inputs to FP64 can reduce the sum of squares and the tangent dot
@@ -542,6 +568,13 @@ views into one packed allocation, VTC keeps their saved tiles. See
   along the contraction axis and zero-mask at least three quarters of it.
   This avoids three padded dots in the product rule. The change in
   accumulation order can affect both primal and tangent rounding.
+
+  With ``fast_math=True``, the reverse CUDA pipeline can widen the
+  final FP16 or BF16 sum feeding a shared FP32 gradient update. For
+  example, when a parameter is cast to BF16 and broadcast over a tile,
+  each BF16 contribution can be widened before summing the tile.
+  This keeps the rounding of the individual contributions and improves
+  accumulation precision. The pointer types stay the same.
 
   In reverse mode with CUDA gradient information, ``fast_math=True`` also
   lets ``TensorCoreReduce`` round a loop-carried FP32 multiplicand at an
