@@ -463,11 +463,13 @@ def _run_enzyme(mod, spec: _DiffSpec):
         arg_activities = tuple(activity_by_name[name] for name in spec.runtime_arg_names)
     except KeyError as exc:
         raise RuntimeError(f"Missing Triton autodiff activity for kernel argument {exc.args[0]!r}") from exc
-    # The pre-AD pass runs before enzyme-wrap sees the activities. An
-    # attention kernel may store the raw mass if its tangent is unobserved.
-    if spec.pass_pipeline is None and spec.mode == _FORWARD_MODE and spec.opt.fast_math:
-        for i, (ty, activity) in enumerate(zip(signature, arg_activities)):
-            if activity == "enzyme_const" and _is_pointer_signature_type(ty):
+    # The pre-AD pass runs before enzyme-wrap sees the activities. Mark
+    # unobserved tangents and passive saved outputs. A separately seeded
+    # normalizer still needs the derivative of the stabilization shift.
+    if spec.pass_pipeline is None and spec.opt.fast_math:
+        for i, (name, ty, activity) in enumerate(zip(spec.runtime_arg_names, signature, arg_activities, strict=True)):
+            if (activity == "enzyme_const" and _is_pointer_signature_type(ty)
+                    and (spec.mode == _FORWARD_MODE or name in spec.opt.saved_outputs)):
                 entry.set_arg_attr(i, "enzymexla_tt_ext.primal_only", 1)
     wrapper, pass_arg = _build_enzyme_module(mod.str_nodebug(), entry_name, signature, spec, arg_activities)
     if spec.keep_temps:

@@ -2345,3 +2345,43 @@ def test_logsumexp_tree_keeps_active_maximum(dtype, fresh_triton_cache):
     fwd[(1,)](Duplicated(x, tangent), Duplicated(total, dtotal), Duplicated(m, dpeak))
     torch.testing.assert_close(dtotal, (x.double().softmax(0) * tangent).sum(0).to(dtype))
     torch.testing.assert_close(dpeak, tangent.gather(0, x.argmax(0, keepdim=True))[0])
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("active_log", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_selected_log_probabilities(active_log, dtype, fresh_triton_cache):
+    @triton.jit
+    def scores(x, a, b, log_mass):
+        row = tl.program_id(0)
+        base = x + row * 128
+        values = tl.load(base + tl.arange(0, 128))
+        m = tl.max(values, axis=0)
+        log = tl.log(tl.sum(tl.exp(values - m), axis=0))
+        tl.store(a + row, (tl.load(base + 5) - m) - log)
+        tl.store(log_mass + row, log)
+        tl.store(b + row, (tl.load(base + 7) - m) - log)
+
+    gen = torch.Generator(device="cuda").manual_seed(31)
+    x = torch.randn(5, 128, dtype=dtype, device="cuda", generator=gen)
+    a, b, log = [torch.empty(5, dtype=dtype, device="cuda") for _ in range(3)]
+    sa, sb, sl = [torch.randn(5, dtype=dtype, device="cuda", generator=gen) for _ in range(3)]
+    scores[(5,)](x, a, b, log)
+    saved = log.clone()
+    ref = x.detach().double().requires_grad_()
+    centered = ref - ref.amax(1, keepdim=True)
+    f = centered.logsumexp(1)
+    u, v = centered[:, 5] - f, centered[:, 7] - f
+    loss = (u * sa + v * sb + f * sl * active_log).sum()
+    (expected,) = torch.autograd.grad(loss, ref)
+    dx = torch.zeros_like(x)
+    diff = autodiff(scores, fast_math=True, zeroed_grad_args="x", saved_output_args="log_mass")
+    selected = Duplicated(log, sl.clone()) if active_log else Const(log)
+    compiled = diff[(5,)](Duplicated(x, dx), Duplicated(a, sa.clone()), Duplicated(b, sb.clone()), selected)
+    for actual, reference in ((a, u), (b, v), (log, f), (dx, expected)):
+        tol = 2e-6 if dtype == torch.float32 else 1e-12
+        torch.testing.assert_close(actual, reference.to(dtype), atol=tol, rtol=tol)
+    torch.testing.assert_close(log, saved, rtol=0, atol=0)
+    # An independent seed on the saved shifted log observes its maximum.
+    assert compiled.asm["ttir"].count('"tt.reduce"') == (4 if active_log else 2)

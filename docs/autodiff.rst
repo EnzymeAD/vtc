@@ -265,6 +265,12 @@ the row maximum as the normalization shift. VTC still sums the shifted
 exponentials because the stored log-sum-exp can be rounded. No new
 forward return, tape argument or cache policy is required.
 
+Selected FP32 or FP64 log probabilities can share a shifted log
+normalizer. With ``fast_math=True``, VTC can detach the shift in
+each score and its normalization when the raw log is a passive
+saved output. Use ``Duplicated`` to seed that output if its own
+derivative is needed. VTC will then keep the shift active.
+
 For normalization, an unrounded saved row mean can replace the scaled
 sum even when centering occurs before the mean store. With
 ``fast_math=True``, a saved FP32 reciprocal standard deviation
