@@ -130,14 +130,14 @@ def test_reverse_optimization_options(monkeypatch):
     runtime = (activities[0], *activities[2:])
     # Specialization drops BLOCK. Only X, V and O have shadows.
     assert spec.pipeline("revdiffespecialized", signature, runtime) == (
-        "enzyme-triton-opt{detach-softmax-shift=true},enzyme-wrap{...},canonicalize,"
+        "enzyme-triton-opt{detach-softmax-shift=true detach-attention-shift=true},enzyme-wrap{...},canonicalize,"
         "remove-unnecessary-enzyme-ops,canonicalize,"
         "enzyme-triton-opt{function=revdiffespecialized roll-fp32-dots=true cache-primal-exp=true "
         "fold-zero-sum-projections=true tensor-core-reduce=true},"
         "lower-enzyme-triton,canonicalize")
     inferred = replace(spec, opt=replace(spec.opt, noalias_args=(3, 4)))
     pre, post = inferred.pipeline("revdiffespecialized", signature, runtime).split("enzyme-wrap{...}")
-    assert pre == "enzyme-triton-opt{detach-softmax-shift=true},"
+    assert pre == "enzyme-triton-opt{detach-softmax-shift=true detach-attention-shift=true},"
     assert post == (
         ",canonicalize,remove-unnecessary-enzyme-ops,canonicalize,"
         "enzyme-triton-opt{function=revdiffespecialized noalias-args=3,4 roll-fp32-dots=true "
@@ -157,6 +157,7 @@ def test_reverse_optimization_options(monkeypatch):
                 hook(None, stages, SimpleNamespace(num_stages=depth), None, None)
                 active = stages["ttir"]("primal", {})
                 pre, post = active.pipeline("revdiffespecialized", signature, runtime).split("enzyme-wrap{...}")
+                assert ("detach-attention-shift=true" in pre) == fast_math
                 assert "schedule-loop-loads" not in pre
                 assert "narrow-carried-dot-inputs" not in pre
                 assert "narrow-negated-dot-inputs" not in pre
@@ -1140,6 +1141,81 @@ def test_forward_online_attention(fast_math, active_mass, fresh_triton_cache):
     torch.testing.assert_close(mass, w.sum(1).float())
     if active_mass:
         torch.testing.assert_close(dmass, (w * (dx - dx.gather(1, index))).sum(1).float())
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("fast_math, expose, dtype", [
+    (False, False, torch.float32),
+    (True, False, torch.float32),
+    (True, True, torch.float32),
+    (True, False, torch.float16),
+    (True, False, torch.bfloat16),
+])
+def test_reverse_masked_attention(fast_math, expose, dtype, fresh_triton_cache):
+    @triton.jit(do_not_specialize=["rows"])
+    def attention(x, v, out, lse, rows, EXPOSE: tl.constexpr):
+        r = tl.arange(0, 16)
+        live = r < rows
+        peak = tl.full((16,), -float("inf"), tl.float32)
+        mass = tl.full((16,), 0., tl.float32)
+        acc = tl.full((16, 16), 0., tl.float32)
+        for start in range(0, 43, 16):
+            j = start + tl.arange(0, 16)
+            s = tl.load(x + r[:, None] * 48 + j[None, :], j[None, :] < 43, -float("inf"))
+            tile = tl.load(v + j[:, None] * 16 + r[None, :], j[:, None] < 43, 0.)
+            high = tl.maximum(peak, tl.max(s, 1))
+            alpha = tl.exp(peak - high)
+            w = tl.exp(s - high[:, None])
+            mass = mass * alpha + tl.sum(w, 1)
+            acc = tl.dot(w.to(tile.dtype), tile, acc * alpha[:, None], input_precision="tf32x3")
+            peak = high
+        safe = tl.where(live, mass, 1.)
+        tl.store(out + r[:, None] * 16 + r[None, :], acc / safe[:, None], live[:, None] & (r[None, :] < 13))
+        if EXPOSE:
+            tl.store(lse + r, peak + tl.log(safe))
+        else:
+            tl.store(lse + r, peak + tl.log(safe), live)
+
+    # Without the LSE store mask the inactive lanes expose the maximum.
+    # Its derivative must survive even though the quotient is masked.
+    reverse = autodiff(attention, fast_math=fast_math, strong_zero=True)
+    gen = torch.Generator().manual_seed(121)
+    dx = torch.full((16, 48), 0.25, device="cuda")
+    dv = torch.full((48, 16), -0.125, device="cuda", dtype=dtype)
+    gx, gv = dx.cpu().double(), dv.cpu().double()
+    previous = None
+    for rows in (11, 7):
+        x = torch.randn((16, 48), generator=gen)
+        v = torch.randn((48, 16), generator=gen).to(dtype)
+        x[0, 2] = x[0, 39] = 8.
+        x[:, 43:] = v[43:, :] = float("nan")
+        dy = torch.randn((16, 16), generator=gen)
+        dl = torch.randn(16, generator=gen)
+        a, b = (t.double().requires_grad_() for t in (x[:, :43], v[:43]))
+        y = a[:rows].softmax(1) @ b[:, :13]
+        z = a[:rows].logsumexp(1)
+        if expose:
+            z = torch.cat([z, a[rows:].max(1).values])
+        ga, gb = torch.autograd.grad((y, z), (a, b), (dy[:rows, :13].double(), dl[:len(z)].double()))
+        gx[:, :43] += ga
+        gv[:43] += gb
+        sy, sl = dy.cuda(), dl.cuda()
+        kernel = reverse[(1,)](Duplicated(x.cuda(), dx), Duplicated(v.cuda(), dv),
+                               DuplicatedNoNeed.from_seed(sy), DuplicatedNoNeed.from_seed(sl),
+                               rows, expose, num_warps=1, num_stages=1)
+        assert previous is None or previous is kernel
+        previous = kernel
+        assert torch.equal(sy.cpu(), dy) and torch.equal(sl.cpu(), dl)
+        # Narrow weights and the two additions to the V gradient round
+        # to the element type. Compare both derivatives with FP64.
+        tol = {torch.float32: 3e-6, torch.float16: 1e-3, torch.bfloat16: 5e-3}[dtype]
+        for actual, expected in ((dx, gx), (dv, gv)):
+            error = actual.cpu().double() - expected
+            assert error.norm() <= tol * expected.norm()
+            assert error.abs().max() <= 2 * tol * expected.abs().max()
+        assert torch.all(dx[:, 43:] == 0.25) and torch.all(dv[43:] == -0.125)
+        assert kernel.asm["ttir"].count('"tt.reduce"') == (3 if fast_math and not expose else 6)
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

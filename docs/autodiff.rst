@@ -671,13 +671,17 @@ views into one packed allocation, VTC keeps their saved tiles. See
   ``strong_zero=True`` when zero seeds must suppress undefined
   intermediate derivatives.
 
-  In online attention, forward mode can omit the derivative of the
+  In online attention, both modes can omit the derivative of the
   running maximum when it rescales the weighted sum and the mass by
   the same factor. The outputs must normalize by that mass, optionally
   also computing log-sum-exp. Empty tiles need a guard against subtracting
-  two negative infinities. A write-only ``Const`` output can receive the
-  raw mass. Use ``Duplicated`` to request its tangent and keep the shift
-  derivative. Rounding weights to FP16 or BF16 can change the tangent.
+  two negative infinities. If a row mask replaces the denominator with
+  one, the stores of the quotient and log-sum-exp must exclude the
+  same rows. A separate active use of the maximum or mass prevents
+  this optimization. In forward mode a write-only ``Const`` output
+  can receive the raw mass. Use ``Duplicated`` to request its tangent.
+  The value dot can consume FP16 or BF16 weights, or FP32 weights with
+  ``ieee`` or ``tf32x3`` precision. Rounding can change the derivative.
 
   For a direct FP32 or FP64 tensor sigmoid, both modes can replace
   ``1 / (1 + exp(-x))`` with a bounded exponential before differentiation.

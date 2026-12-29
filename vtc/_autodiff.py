@@ -68,9 +68,9 @@ def _enzyme_pipeline(mode: str, *, fast_math: bool = False, post_ad: str = _OPT)
     if fast_math:
         options = "detach-softmax-shift=true"
         if mode == _FORWARD_MODE:
-            options += " expand-padded-dots=true detach-attention-shift=true"
+            options += " expand-padded-dots=true"
             post_ad += "{simplify-rms-jvp=true}"
-        pre_ad += f"{{{options}}}"
+        pre_ad += f"{{{options} detach-attention-shift=true}}"
     # stop_gradient introduces enzyme.ignore_derivatives even in strict JVPs.
     passes = [pre_ad, _WRAP, "canonicalize", "remove-unnecessary-enzyme-ops", "canonicalize", post_ad]
     if mode == _REVERSE_MODE:
@@ -1270,8 +1270,10 @@ def autodiff(
     This can change rounding independently of ``fast_math``.
     Use ``fast_math=True`` for finite softmax or log-softmax inputs to
     detach a shared maximum and differentiate matched FP32 and FP64
-    log-softmax from its normalized result. FP32 and FP64 tensor sigmoids can use a
-    bounded exponential. FP64 can share a reciprocal with the derivative.
+    log-softmax from its normalized result. In online attention the
+    common rescaling of a weighted sum and its mass can cancel in their
+    quotient and in log-sum-exp. FP32 and FP64 tensor sigmoids can use
+    a bounded exponential. FP64 can share a reciprocal with the derivative.
     These rewrites may change primal rounding. In reverse mode
     it can also round an FP32 loop variable to FP16 or BF16 when used as a
     gradient dot input, and recover negated FP16 or BF16 dot operands.
