@@ -500,7 +500,16 @@ views into one packed allocation, VTC keeps their saved tiles. See
   ``log2`` pair uses ``exp2(y)``. In a loop this can save recomputation
   at the cost of storing a full tile per normalization. Both rewrites can
   change derivative rounding. Separate uses of the unnormalized weights
-  prevent the match.
+  prevent the match. For a row-wise online log-sum-exp without empty-row
+  guards, the first tile must have a finite logit in every row. The
+  running mass must only feed the normalization. A separately returned
+  maximum keeps its own derivative.
+
+  Before forward AD, ``fast_math=True`` can expand an IEEE FP32 dot into
+  outer products when both operands load the same one to four coordinates
+  along the contraction axis and zero-mask at least three quarters of it.
+  This avoids three padded dots in the product rule. The change in
+  accumulation order can affect both primal and tangent rounding.
 
   In reverse mode with CUDA gradient information, ``fast_math=True`` also
   lets ``TensorCoreReduce`` round a loop-carried FP32 multiplicand at an

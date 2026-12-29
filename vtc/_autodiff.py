@@ -27,7 +27,12 @@ _OPT = "enzyme-triton-opt"
 
 
 def _enzyme_pipeline(mode: str, *, fast_math: bool = False, post_ad: str = _OPT) -> str:
-    pre_ad = _OPT + ("{detach-softmax-shift=true}" if fast_math else "")
+    pre_ad = _OPT
+    if fast_math:
+        options = "detach-softmax-shift=true"
+        if mode == _FORWARD_MODE:
+            options += " expand-padded-dots=true"
+        pre_ad += f"{{{options}}}"
     passes = [pre_ad, _WRAP, "canonicalize"]
     # Detaching the shift introduces enzyme.ignore_derivatives in either mode.
     if mode == _REVERSE_MODE or fast_math:
@@ -1204,6 +1209,8 @@ def fwddiff(kernel: JITFunction[Any] | None = None,
     Use this function as a decorator or pass a JIT kernel directly.
     Use ``Duplicated(primal, tangent)`` for each active argument.
     This accepts the same ``strong_zero``, ``fast_math`` and ``pass_pipeline``
-    options as ``autodiff``.
+    options as ``autodiff``. With ``fast_math=True``, short zero-padded FP32
+    dots can expand into outer products before AD. Both the primal and
+    tangent can round differently.
     """
     return autodiff(kernel, mode=_FORWARD_MODE, **kwargs)

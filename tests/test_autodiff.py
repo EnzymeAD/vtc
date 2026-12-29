@@ -213,7 +213,7 @@ def test_forward_optimization_options():
     diff = fwddiff(kernel, fast_math=True)
     spec = _DiffSpec(diff._mode, ("X",), ("enzyme_dup",), ("X",), "test-version", None, False, opt=diff._opt)
     assert spec.pipeline("fwddiffekernel", ("*fp32",), spec.arg_activities) == (
-        "enzyme-triton-opt{detach-softmax-shift=true},enzyme-wrap{...},canonicalize,"
+        "enzyme-triton-opt{detach-softmax-shift=true expand-padded-dots=true},enzyme-wrap{...},canonicalize,"
         "remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt")
     with pytest.raises(ValueError, match="pass_pipeline replaces"):
         autodiff(kernel, pass_pipeline="enzyme-wrap{...}", fast_math=True)
@@ -678,6 +678,70 @@ def test_optimized_softmax_compile(mode, fast_math, fresh_triton_cache):
     # In reverse only the seed-clearing store remains.
     assert ttir.count("tt.store") == (2 if mode == "ForwardMode" else 1)
     assert "enzyme." not in ttir
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("width, fast_math", [(2, False), (2, True), (3, True), (8, True)])
+def test_forward_padded_dot(width, fast_math, fresh_triton_cache):
+    @triton.jit
+    def short_dot(x, y, bias, out, D: tl.constexpr):
+        i, j, k = tl.arange(0, 16), tl.arange(0, 32), tl.arange(0, 16)
+        a = tl.load(x + i[:, None] * D + k[None, :], (i[:, None] < 13) & (k[None, :] < D), 0.)
+        b = tl.load(y + j[None, :] * D + k[:, None], (j[None, :] < 29) & (k[:, None] < D), 0.)
+        offset = i[:, None] * 32 + j[None, :]
+        tl.store(out + offset, tl.dot(a, b, tl.load(bias + offset), input_precision="ieee"))
+
+    torch.manual_seed(42)
+    x, dx = torch.randn(2, 16, width, device="cuda")
+    y, dy = torch.randn(2, 32, width, device="cuda")
+    bias, dbias = torch.randn(2, 16, 32, device="cuda")
+    out, dout = torch.empty_like(bias), torch.empty_like(bias)
+    diff = fwddiff(short_dot, fast_math=fast_math)
+    binary = diff[(1,)](Duplicated(x, dx), Duplicated(y, dy), Duplicated(bias, dbias),
+                        Duplicated(out, dout), width)
+    # The padded output rows/columns must still receive the bias and its direction.
+    ref, dref = bias.double(), dbias.double()
+    a, da, b, db = x[:13].double(), dx[:13].double(), y[:29].double(), dy[:29].double()
+    ref[:13, :29] += a @ b.T
+    dref[:13, :29] += da @ b.T + a @ db.T
+    torch.testing.assert_close(out, ref.float())
+    torch.testing.assert_close(dout, dref.float())
+    assert binary.asm["ttir"].count("tt.dot ") == (0 if fast_math and width <= 4 else 3)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("return_peak", [False, True])
+def test_forward_online_logsumexp(return_peak, fresh_triton_cache):
+    @triton.jit
+    def normalize(x, out, peak):
+        rows = tl.arange(0, 16)
+        maximum = tl.full((16,), -float("inf"), tl.float32)
+        mass = tl.full((16,), 0., tl.float32)
+        for start in range(0, 75, 32):
+            j = start + tl.arange(0, 32)
+            tile = tl.load(x + rows[:, None] * 75 + j[None, :], j[None, :] < 75, -float("inf"))
+            high = tl.maximum(maximum, tl.max(tile, 1))
+            mass = mass * tl.exp(maximum - high) + tl.sum(tl.exp(tile - high[:, None]), 1)
+            maximum = high
+        tl.store(out + rows, (1. - maximum) - tl.log(mass))
+        if peak is not None:
+            tl.store(peak + rows, maximum)
+
+    torch.manual_seed(42)
+    x, dx = torch.randn(2, 16, 75, device="cuda")
+    out, dout, peak, dpeak = torch.empty(4, 16, device="cuda")
+    last = Duplicated(peak, dpeak) if return_peak else None
+    binary = fwddiff(normalize, fast_math=True)[(1,)](Duplicated(x, dx), Duplicated(out, dout), last)
+    torch.testing.assert_close(out, (1. - x.double().logsumexp(1)).float())
+    torch.testing.assert_close(dout, -(x.double().softmax(1) * dx.double()).sum(1).float())
+    if return_peak:
+        torch.testing.assert_close(peak, x.amax(1))
+        torch.testing.assert_close(dpeak, dx.gather(1, x.argmax(1, keepdim=True)).squeeze(1))
+    else:
+        # The maximum, the mass and its tangent each need one reduction.
+        assert binary.asm["ttir"].count('"tt.reduce"') == 3
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
