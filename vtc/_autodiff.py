@@ -481,6 +481,11 @@ def _run_enzyme(mod, spec: _DiffSpec):
     pipeline = spec.pipeline(diff_name, signature, arg_activities).replace(_WRAP, f"enzyme-wrap{{{pass_arg}}}")
     try:
         _, output = enzyme_call.run_pass_pipeline([], wrapper, pipeline)
+        # Canonicalization can merge early exits and leave a branch-history
+        # pop unused. Run Enzyme's dead-cache proof on that residual IR
+        # before handing it to Triton, which cannot parse Enzyme caches.
+        if spec.pass_pipeline is None and spec.mode == _REVERSE_MODE and "!enzyme.Cache<" in output:
+            _, output = enzyme_call.run_pass_pipeline([], output, "remove-unnecessary-enzyme-ops,canonicalize")
     except ValueError as exc:
         # Enzyme-JAX also wraps pass diagnostics in a generic parse error.
         detail = str(exc).split("Pipeline failed:", 1)[-1].strip()

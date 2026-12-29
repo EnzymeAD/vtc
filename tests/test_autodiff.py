@@ -2385,3 +2385,41 @@ def test_selected_log_probabilities(active_log, dtype, fresh_triton_cache):
     torch.testing.assert_close(log, saved, rtol=0, atol=0)
     # An independent seed on the saved shifted log observes its maximum.
     assert compiled.asm["ttir"].count('"tt.reduce"') == (4 if active_log else 2)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+def test_reverse_loop_with_merged_exits(fresh_triton_cache):
+    @triton.jit
+    def recurrence(x, length, loss):
+        n = tl.load(length)
+        if n < 0:
+            tl.store(loss, float("nan"))
+            return
+        if n == 0:
+            tl.store(loss, float("inf"))
+            return
+        n = tl.minimum(n, 8)
+        v = tl.full([32], 1.0, tl.float32)
+        for i in range(n):
+            v = tl.sqrt(v + tl.load(x + 32 * i + tl.arange(0, 32)))
+        tl.store(loss, tl.sum(v, 0))
+
+    x = torch.linspace(0.1, 2.0, 256, device="cuda").reshape(8, 32)
+    n = torch.empty(1, dtype=torch.int32, device="cuda")
+    seed = torch.tensor([-0.75], device="cuda")
+    rev = autodiff(recurrence, fast_math=True, zeroed_grad_args="x")
+    for count in (5, 0, -1, 8):
+        dx = torch.zeros_like(x)
+        n.fill_(count)
+        rev[(1,)](Duplicated(x, dx), Const(n), DuplicatedNoNeed.from_seed(seed))
+        if count > 0:
+            ref = x.double().requires_grad_()
+            value = 1.0
+            for row in ref[:count]:
+                value = torch.sqrt(value + row)
+            (grad,) = torch.autograd.grad(value.sum() * seed[0], ref)
+            torch.testing.assert_close(dx, grad.float(), rtol=2e-6, atol=2e-7)
+        else:
+            assert torch.count_nonzero(dx) == 0
+        assert seed[0] == -0.75

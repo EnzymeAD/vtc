@@ -534,6 +534,13 @@ facts is
 
    enzyme-triton-opt,enzyme-wrap{...},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=rev tensor-core-reduce=true},lower-enzyme-triton,canonicalize
 
+If the default reverse pipeline leaves an Enzyme cache, VTC runs
+``remove-unnecessary-enzyme-ops,canonicalize`` on that module once
+more. For example, after two early exits merge, the reverse branch
+can disappear while a pop of its branch index remains. This cleanup
+only removes a cache when Enzyme proves it unnecessary. Live loop
+storage still needs a static bound. A custom pipeline is unchanged.
+
 The default forward pipeline is
 
 .. code-block:: text
