@@ -786,6 +786,35 @@ def test_reverse_duplicated_no_need_masked_output(fresh_triton_cache, monkeypatc
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+def test_saved_output_segmented_gather(fresh_triton_cache):
+    @triton.jit
+    def mix(x, weight, y):
+        i = tl.program_id(0) * 64 + tl.arange(0, 64)
+        current = tl.load(x + i).to(tl.float32)
+        prev = tl.load(x + i - 32, i % 96 >= 32, other=0.).to(tl.float32)
+        scale = tl.load(weight + i % 32).to(tl.float32)
+        tl.store(y + i, current + prev * scale)
+
+    # The second segment starts halfway through the middle program.
+    x = torch.randn((2, 3, 32), device="cuda", dtype=torch.float16)
+    weight = torch.arange(-16, 16, device=x.device, dtype=x.dtype) / 16
+    dy = torch.arange(x.numel(), device=x.device, dtype=x.dtype).reshape_as(x) % 29 - 14
+    y = torch.empty_like(x)
+    mix[(3,)](x, weight, y)
+    saved, seed = y.clone(), dy.clone()
+    expected = seed.clone()
+    expected[:, :-1] += seed[:, 1:] * weight
+    reverse = autodiff(mix, fast_math=True, zeroed_grad_args=("x",), saved_output_args=("y",))
+    for _ in range(2):
+        dx = torch.zeros_like(x)
+        compiled = reverse[(3,)](Duplicated(x, dx), Const(weight), Duplicated(y, dy))
+        assert "tt.atomic_rmw" not in compiled.asm["ttir"]
+        assert torch.equal(y, saved)
+        assert torch.equal(dy, seed)
+        torch.testing.assert_close(dx, expected)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
 def test_reverse_borrowed_seed(fresh_triton_cache):
     @triton.jit
     def square(x, y):
@@ -803,6 +832,29 @@ def test_reverse_borrowed_seed(fresh_triton_cache):
         assert compiled.metadata.vtc_readonly_seeds == ["y"]
         torch.testing.assert_close(seed, saved)
         torch.testing.assert_close(dx, 2 * x * saved)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+def test_reverse_borrowed_seed_early_return(fresh_triton_cache):
+    @triton.jit
+    def copy_rows(x, keep, y):
+        row = tl.program_id(0)
+        if tl.load(keep + row) == 0:
+            return
+        i = row * 32 + tl.arange(0, 32)
+        tl.store(y + i, tl.load(x + i))
+
+    x = torch.randn((3, 32), device="cuda")
+    keep = torch.tensor([1, 0, 1], device="cuda", dtype=torch.int32)
+    seed = torch.randn_like(x)
+    dy = seed.clone()
+    reverse = autodiff(copy_rows, fast_math=True, zeroed_grad_args=("x",))
+    for _ in range(2):
+        dx = torch.zeros_like(x)
+        compiled = reverse[(3,)](Duplicated(x, dx), Const(keep), DuplicatedNoNeed.from_seed(dy))
+        assert compiled.metadata.vtc_readonly_seeds == ["y"]
+        assert torch.equal(dy, seed)
+        torch.testing.assert_close(dx, seed * keep[:, None])
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

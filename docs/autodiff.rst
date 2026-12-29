@@ -170,12 +170,17 @@ this inference.
 
 For these direct pairs, VTC also tells Enzyme that the caller does not
 observe the outgoing shadow. If the clear is unnecessary inside the
-pullback, Enzyme can omit it and its associated barrier. VTC borrows a
-contiguous incoming cotangent only when the final derivative TTIR uses
-its pointer exclusively for address calculations and loads. Each launch
-checks alignment and disjoint storage, including other seeds. Otherwise
-VTC uses a private copy. The caller's cotangent stays intact in either
-case. Ordinary non-atomic output stores must be race-free across the grid.
+pullback, Enzyme can omit it and its associated barrier. A program may
+return early before its only store, as when skipping padding. That store
+can still qualify if no path leads back to it. A repeated store may need
+the zero from a later iteration.
+
+VTC borrows a contiguous incoming cotangent only when the final
+derivative TTIR uses its pointer exclusively for address calculations
+and loads. Each launch checks alignment and disjoint storage, including
+other seeds. If either check fails, VTC uses a private copy. The caller's
+cotangent stays intact in either case. Ordinary non-atomic output stores
+must be race-free across the grid.
 
 If you have already run the forward kernel, the direct reverse launcher
 can use its existing outputs. For example, suppose a kernel writes a
@@ -261,6 +266,12 @@ This changes the summation order. All loads needed for recomputation must
 be safe to repeat. For example, a seed that another program clears blocks
 the rewrite. Use ``DuplicatedNoNeed.from_seed`` for a write-only output
 when you want to preserve its seed. Unproven shared updates stay atomic.
+
+For a weighted shift within a sequence, the program that owns an input
+gradient can gather the next token's seed and apply the weight locally.
+This requires a read-only seed and a weight that no program can modify.
+A disjoint write-only output, including one in ``saved_output_args``, does
+not interfere with the weight. A possible alias still blocks the gather.
 
 For fresh, zeroed FP16, BF16 and FP32 gradients, one writer can store the
 contribution directly. Direct ``vtc.autodiff`` launches preserve existing
