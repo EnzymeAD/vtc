@@ -1640,6 +1640,35 @@ def test_reverse_atomic_dot_reduction(fresh_triton_cache):
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
 @pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_borrow_seed_across_early_return(dtype, fresh_triton_cache):
+    @triton.jit
+    def rows(x, valid, y):
+        row = tl.program_id(0)
+        if tl.load(valid + row) == 0:
+            tl.store(y + row, 0.)
+            return
+        value = tl.load(x + row)
+        tl.store(y + row, value * value)
+
+    # The constant-output branch can discard the seed. Its address is
+    # identical to the address read by the other branch of this program.
+    x = torch.arange(7, device="cuda", dtype=dtype) - 2
+    valid = torch.tensor([1, 1, 0, 1, 0, 0, 1], device="cuda", dtype=torch.int32)
+    dy = 2 * x + 1
+    incoming = dy.clone()
+    reverse = autodiff(rows, fast_math=True, zeroed_grad_args="x")
+    for _ in range(2):
+        dx = torch.zeros_like(x)
+        kernel = reverse[(7,)](Duplicated(x, dx), Const(valid), DuplicatedNoNeed.from_seed(dy))
+        torch.testing.assert_close(dx, 2 * x * valid * incoming, atol=0, rtol=0)
+        assert kernel.metadata.vtc_readonly_seeds == ["y"]
+        assert torch.equal(dy, incoming)
+        valid.logical_not_()
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
 @pytest.mark.parametrize("fresh", [False, True])
 def test_reverse_grid_stride_bounds(fresh, fresh_triton_cache):
     @triton.jit(do_not_specialize=["t", "u", "n"])
