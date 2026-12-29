@@ -123,8 +123,8 @@ For the vector-add kernel above:
 Here ``zeroed_grad_args`` names the two inputs whose gradient buffers the
 caller has already zeroed. Omit an input from this tuple when accumulating
 into a prefilled buffer. A gradient that starts at zero on the first launch
-may already contain contributions on the second. When autotuning, reset
-the buffers before every trial as well as the final launch.
+may already contain contributions on the second. If you run a tuning
+loop yourself, reset the buffers before every trial and the final launch.
 
 When you need only gradients, use ``DuplicatedNoNeed(output, seed)`` for a
 write-only output. This reverse-mode activity still supplies a pointer pair.
@@ -372,6 +372,45 @@ Reverse mode differentiates the TTIR entry function directly.
 It does not need ``tensor_shape``. The argument remains available for forward mode.
 The Enzyme-JAX build must include the Triton reverse rules and the
 ``remove-unnecessary-enzyme-ops`` pass. Unsupported operations cause a compilation error.
+
+Autotuning
+----------
+
+Pass a Triton autotuner directly to ``autodiff`` or ``fwddiff``. Apply
+``@triton.autotune`` immediately above ``@triton.jit``. For example,
+
+.. code-block:: python
+
+   @triton.autotune(configs=[triton.Config({"BLOCK": b}) for b in (128, 256)], key=["n"])
+   @triton.jit
+   def square(x, y, n, BLOCK: tl.constexpr):
+       i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+       a = tl.load(x + i, mask=i < n, other=0.0)
+       tl.store(y + i, a * a, mask=i < n)
+
+   reverse = vtc.autodiff(square, fast_math=True)
+   grid = lambda meta: (triton.cdiv(meta["n"], meta["BLOCK"]),)
+   reverse[grid](vtc.Duplicated(x, dx), vtc.DuplicatedNoNeed.from_seed(dy), x.numel())
+
+Triton tunes each derivative independently with its own key and
+activity and dtype information. ``reverse.best_config`` gives the selected
+configuration. To use a different search space, apply
+``triton.autotune(configs=reverse_configs, key=["n"])(square.fn)`` and
+pass that tuner to VTC. The callable grid sees the primal arguments and
+each candidate's meta-parameters.
+
+VTC uses private PyTorch derivative buffers during tuning and resets
+them before each trial. This includes prefilled gradients and output
+seeds that a store consumes. Temporary storage can be as large as the
+original backing allocations, including for views. Only the selected
+launch updates the caller's derivative buffers. As on a fixed launch,
+the caller initializes any ``zeroed_grad_args`` and supplies seeds.
+Triton's ``reset_to_zero``, ``restore_value`` and config hooks still apply
+to the primal arguments. Use ``restore_value`` for in-place primal inputs
+that must be restored between trials. A custom timer may switch streams,
+so VTC synchronizes the caller's CUDA stream before each such timing
+run on a cache miss. See ``examples/autotune.py`` for two consecutive
+accumulations.
 
 Strong zero
 -----------

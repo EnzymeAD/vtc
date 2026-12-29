@@ -75,9 +75,9 @@ AD if the same binding is valid.
 **Direct Triton launches** — use `vtc.fwddiff(kernel)[grid]` for tangents
 or `vtc.autodiff(kernel)[grid]` for combined reverse. Pair active pointers
 with `vtc.Duplicated` and mark inactive pointers with `vtc.Const`. Raw
-reverse adds to input gradients. Zero them for each independent launch and
-autotuning trial. Restore output seeds too, since ordinary stores consume
-them. On versions with `zeroed_grad_args`, this is a promise about the
+reverse adds to input gradients. Zero them for each independent launch.
+Restore output seeds too, since ordinary stores consume them.
+On versions with `zeroed_grad_args`, this is a promise about the
 buffers you already cleared. Omit it for accumulation. VTC automatically
 checks whether reverse mode can reload immutable inputs from disjoint
 CUDA storage. Views sharing an allocation keep their saved tiles.
@@ -103,6 +103,12 @@ Use matching shape and element strides, a 16-byte aligned destination,
 disjoint storage and the default reverse pipeline. Keep output seeds and
 JVP tangents in their primal dtype. Check both fresh and accumulated
 gradients as in `examples/gradient_precision.py`.
+
+For autotuning, pass `@triton.autotune` directly over `@triton.jit`
+to `autodiff` or `fwddiff`. VTC tunes the derivative independently
+using private PyTorch derivative buffers. Keep Triton's reset and
+restore settings for mutated primals. A manual tuning loop must also
+restore gradients and seeds before each trial. See `examples/autotune.py`.
 
 ## Verify the requested operator
 

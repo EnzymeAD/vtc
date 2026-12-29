@@ -19,6 +19,7 @@ from typing import Any, Callable, Iterable, Protocol, Sequence, TypedDict, Unpac
 
 from triton import JITFunction, knobs
 from triton.language import core
+from triton.runtime.autotuner import Autotuner
 
 __all__ = ["Const", "Duplicated", "DuplicatedNoNeed", "autodiff", "fwddiff", "saved_value", "stop_gradient"]
 
@@ -1192,11 +1193,11 @@ class _DiffOptions(_ForwardOptions, total=False):
     saved_output_args: Sequence[str]
 
 
-_KernelDecorator = Callable[[JITFunction[Any]], _AutodiffKernel]
+_KernelDecorator = Callable[[JITFunction[Any] | Autotuner], _AutodiffKernel]
 
 
 @overload
-def autodiff(kernel: JITFunction[Any], *, mode: str = ..., **kwargs: Unpack[_DiffOptions]) -> _AutodiffKernel: ...
+def autodiff(kernel: JITFunction[Any] | Autotuner, *, mode: str = ..., **kwargs: Unpack[_DiffOptions]) -> _AutodiffKernel: ...
 
 
 @overload
@@ -1204,7 +1205,7 @@ def autodiff(kernel: None = None, *, mode: str = ..., **kwargs: Unpack[_DiffOpti
 
 
 def autodiff(
-    kernel: JITFunction[Any] | None = None,
+    kernel: JITFunction[Any] | Autotuner | None = None,
     *,
     mode: str = _REVERSE_MODE,
     arg_activities: Iterable[str | None] | None = None,
@@ -1219,6 +1220,9 @@ def autodiff(
     """Differentiate a kernel. The default mode is ``ReverseModeCombined``.
 
     Use this function as a decorator or pass a JIT kernel directly.
+    A Triton autotuner on a JIT kernel tunes the derivative separately.
+    Trials use private PyTorch derivative buffers. Keep Triton reset and
+    restore hooks for the primal arguments.
     The mode must be ``ForwardMode`` or ``ReverseModeCombined``.
     In reverse mode, use ``Duplicated(primal, gradient)`` for each active pointer.
     A CUDA PyTorch FP16 or BF16 input may have an FP32 gradient with
@@ -1287,8 +1291,12 @@ def autodiff(
     opt = _TritonOpt(fast_math=fast_math, zeroed_grad_args=names(zeroed_grad_args),
                      saved_outputs=names(saved_output_args))
 
-    def decorator(fn: JITFunction[Any]) -> _AutodiffKernel:
-        return _AutodiffKernel(
+    def decorator(fn: JITFunction[Any] | Autotuner) -> _AutodiffKernel:
+        factory = _AutodiffKernel
+        if isinstance(fn, Autotuner):
+            from ._autotune import _TunedAutodiff
+            factory = _TunedAutodiff
+        return factory(
             fn,
             mode=mode,
             arg_activities=arg_activities,
@@ -1305,18 +1313,21 @@ def autodiff(
 
 
 @overload
-def fwddiff(kernel: JITFunction[Any], **kwargs: Unpack[_ForwardOptions]) -> _AutodiffKernel: ...
+def fwddiff(kernel: JITFunction[Any] | Autotuner, **kwargs: Unpack[_ForwardOptions]) -> _AutodiffKernel: ...
 
 
 @overload
 def fwddiff(kernel: None = None, **kwargs: Unpack[_ForwardOptions]) -> _KernelDecorator: ...
 
 
-def fwddiff(kernel: JITFunction[Any] | None = None,
+def fwddiff(kernel: JITFunction[Any] | Autotuner | None = None,
             **kwargs: Unpack[_ForwardOptions]) -> _AutodiffKernel | _KernelDecorator:
     """Differentiate a kernel in ``ForwardMode``.
 
     Use this function as a decorator or pass a JIT kernel directly.
+    A Triton autotuner on a JIT kernel tunes the derivative separately.
+    Trials use private PyTorch derivative buffers. Keep Triton reset and
+    restore hooks for the primal arguments.
     Use ``Duplicated(primal, tangent)`` for each active argument.
     This accepts the same ``strong_zero``, ``fast_math`` and ``pass_pipeline``
     options as ``autodiff``. With ``fast_math=True``, short zero-padded FP32

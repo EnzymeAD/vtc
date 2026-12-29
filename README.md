@@ -63,9 +63,14 @@ If you initialize dQ, dK and dV to zero before every launch, use
 `vtc.autodiff(kernel, zeroed_grad_args=("q", "k", "v"))` with the kernel's
 input names. When one program owns a gradient tile, the first write can
 skip loading the old gradient. Later loops still add to that tile.
-The caller must still zero these buffers, including before each autotuning
-trial. Shared updates can read the old value and masks can leave elements
+The caller must still zero these buffers before each independent launch.
+Shared updates can read the old value and masks can leave elements
 untouched. Omit `zeroed_grad_args` to accumulate into existing gradients.
+
+Pass a kernel decorated with `@triton.autotune` directly to `autodiff` or
+`fwddiff` to tune derivatives independently. VTC gives tuning trials
+private PyTorch derivative buffers. See [autotuning](examples/autotune.py).
+
 For masked operations with invalid values on inactive lanes, enable strong
 zero with `vtc.autodiff(kernel, strong_zero=True)`. This option is off by
 default in both modes.
