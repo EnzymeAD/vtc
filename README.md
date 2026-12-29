@@ -66,6 +66,11 @@ For masked operations with invalid values on inactive lanes, enable strong
 zero with `vtc.autodiff(kernel, strong_zero=True)`. This option is off by
 default in both modes.
 
+Inside a kernel, `vtc.stop_gradient(x)` detaches a single use.
+`vtc.saved_value(expr, saved)` lets reverse use an equivalent value
+while differentiating `expr`. The [worked example](examples/saved_value.py)
+checks both annotations across two calls.
+
 ## Install
 
 VTC requires the Triton-enabled `enzyme-ad` wheel pinned in

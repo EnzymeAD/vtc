@@ -89,6 +89,14 @@ the Triton body with `tl.make_tensor_descriptor` before any loop. Check
 `docs/autodiff.rst` at the installed revision before reusing forward outputs,
 omitting buffers or changing numerical options.
 
+Use `vtc.stop_gradient(x)` inside the kernel when only one use of `x`
+is passive. For a write-only forward output prefer `saved_output_args`.
+For an equivalent, available intermediate use `vtc.saved_value(expr, saved)`
+in reverse. Both operands must have the same floating dtype and shape.
+Keep `expr` as the differentiable primal and check the supplied value
+on a fresh call. The derivative follows only `expr`. See
+`examples/saved_value.py`.
+
 ## Verify the requested operator
 
 Compare outputs and each requested derivative to the original or a PyTorch

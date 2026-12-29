@@ -192,6 +192,37 @@ argument shares the seed. The caller's cotangent stays intact in either
 case. Ordinary non-atomic output stores
 must be race-free across the grid.
 
+Inside a Triton kernel, ``vtc.stop_gradient(x)`` returns the same
+floating-point value but gives this use zero derivative in both modes.
+Other uses of ``x`` stay active. For example, ``a * vtc.stop_gradient(a)``
+has derivative ``a``. Use ``Const`` when the entire argument is passive.
+
+Use ``vtc.saved_value(expr, saved)`` when an equivalent value of a
+specific expression is already available. The reverse kernel uses
+``saved`` as the primal result and propagates the incoming gradient
+through ``expr`` only. It can remove a reduction whose inputs are no
+longer needed. This operation allocates no storage. An ordinary Triton
+launch and a JVP evaluate ``expr``. Both arguments must have the same
+floating-point type and shape. As with any function call, both argument
+expressions must be valid for the executed path. In particular, guard
+reads of optional buffers.
+
+.. code-block:: python
+
+   total = tl.sum(a, 0)
+   if REVERSE:
+       total = vtc.saved_value(total, tl.load(totals + row))
+   else:
+       tl.store(totals + row, total)
+   weight = vtc.stop_gradient(tl.sigmoid(total))
+   tl.store(out + row, weight * total * total)
+
+The caller is responsible for matching the specialization, inputs and
+precision of ``saved`` on every invocation. A stale cache or a rounded
+lower-precision substitute can change gradients. See
+``examples/saved_value.py`` for a two-call check against FP64. Both
+annotations use the default VTC compiler pipeline.
+
 If you have already run the forward kernel, the direct reverse launcher
 can use its existing outputs. For example, suppose a kernel writes a
 loss and an auxiliary normalizer, and only the loss receives a gradient.

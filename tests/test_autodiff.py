@@ -790,7 +790,8 @@ def test_reverse_autodiff_module_and_launcher_signature(output_activity):
     assert pipeline(spec) == ("enzyme-triton-opt,enzyme-wrap{...},canonicalize,remove-unnecessary-enzyme-ops,"
                               "canonicalize,enzyme-triton-opt{function=revdiffekernel "
                               "tensor-core-reduce=true},lower-enzyme-triton,canonicalize")
-    assert pipeline(forward) == "enzyme-triton-opt,enzyme-wrap{...},canonicalize,enzyme-triton-opt"
+    assert pipeline(forward) == ("enzyme-triton-opt,enzyme-wrap{...},canonicalize,remove-unnecessary-enzyme-ops,"
+                                 "canonicalize,enzyme-triton-opt")
     assert pipeline(replace(spec, pass_pipeline="enzyme-wrap{...}")) == "enzyme-wrap{...}"
     assert _pipeline_cache_key(spec) != _pipeline_cache_key(forward)
     # An explicit Enzyme-only pipeline bypasses the native TTIR optimizer.
@@ -1942,3 +1943,71 @@ def test_fwddiff_vector_add(pipeline, fresh_triton_cache):
 
     torch.testing.assert_close(output, x + y)
     torch.testing.assert_close(doutput, dx + dy)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.parametrize("fast", [False, True])
+def test_stop_gradient_per_use(fast, fresh_triton_cache):
+    @triton.jit
+    def scale(x, out):
+        i = tl.arange(0, 64)
+        a = tl.load(x + i)
+        w = vtc.stop_gradient(tl.sum(a, 0))
+        tl.store(out + i, a * w + vtc.stop_gradient(a))
+
+    vjp = autodiff(scale, fast_math=fast, zeroed_grad_args=("x",))
+    jvp = fwddiff(scale, fast_math=fast)
+    x = torch.arange(64, device="cuda", dtype=torch.float32) / 64
+    y, dy, dx = torch.empty_like(x), torch.empty_like(x), torch.empty_like(x)
+    for step in range(2):
+        x.add_(step)
+        seed = x.flip(0)
+        expected = x * x.sum() + x
+        tangent = seed * x.sum()
+        scale[(1,)](x, y)
+        torch.testing.assert_close(y, expected)
+        dx.zero_()
+        vjp[(1,)](Duplicated(x, dx), Duplicated(y, seed.clone()))
+        torch.testing.assert_close(y, expected)
+        torch.testing.assert_close(dx, tangent)
+        jvp[(1,)](Duplicated(x, seed), Duplicated(y, dy))
+        torch.testing.assert_close(y, expected)
+        torch.testing.assert_close(dy, tangent)
+        # Re-enter the ordinary compilation path after the derivative traces.
+        scale[(1,)](x, y, num_warps=2)
+        torch.testing.assert_close(y, expected)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.parametrize("vector", [False, True])
+def test_saved_value_reuses_only_primal(vector, fresh_triton_cache):
+    @triton.jit
+    def square_sum(x, cache, out, VECTOR: tl.constexpr):
+        i = tl.arange(0, 64)
+        a = tl.load(x + i)
+        if VECTOR:
+            total = vtc.saved_value(a + a, tl.load(cache + i))
+            tl.store(out + i, total * total)
+        else:
+            total = vtc.saved_value(tl.sum(a, 0), tl.load(cache))
+            tl.store(out, total * total)
+
+    vjp = autodiff(square_sum, zeroed_grad_args=("x",))
+    jvp = fwddiff(square_sum)
+    x = torch.arange(64, device="cuda", dtype=torch.float32) / 64
+    for step in range(2):
+        x.add_(step)
+        cache = 2.0 * x if vector else x.sum().view(1)
+        incoming = torch.full_like(cache, 2.0 - step)
+        dx, dc = torch.zeros_like(x), torch.ones_like(cache)
+        y, dy = torch.empty_like(cache), torch.empty_like(cache)
+        square_sum[(1,)](x, cache, y, vector)
+        torch.testing.assert_close(y, cache.square())
+        binary = vjp[(1,)](Duplicated(x, dx), Duplicated(cache, dc), Duplicated(y, incoming.clone()), vector)
+        torch.testing.assert_close(y, cache.square())
+        torch.testing.assert_close(dx, ((4 if vector else 2) * incoming * cache).expand_as(x))
+        torch.testing.assert_close(dc, torch.ones_like(dc))
+        assert "tt.extern_elementwise" not in binary.asm["ttir"]
+        assert "tt.reduce" not in binary.asm["ttir"]
+        jvp[(1,)](Duplicated(x, torch.ones_like(x)), Duplicated(cache, dc), Duplicated(y, dy), vector)
+        torch.testing.assert_close(dy, 2 * cache * (2 if vector else 64))

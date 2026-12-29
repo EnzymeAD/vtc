@@ -1,8 +1,8 @@
 """Automatic differentiation for Triton kernels."""
 
-from ._autodiff import Const, Duplicated, DuplicatedNoNeed, autodiff, fwddiff
+from ._autodiff import Const, Duplicated, DuplicatedNoNeed, autodiff, fwddiff, saved_value, stop_gradient
 
-__all__ = ["Const", "Duplicated", "DuplicatedNoNeed", "autodiff", "fwddiff"]
+__all__ = ["Const", "Duplicated", "DuplicatedNoNeed", "autodiff", "fwddiff", "saved_value", "stop_gradient"]
 
 
 def __getattr__(name):

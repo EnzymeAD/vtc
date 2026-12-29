@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from importlib import import_module
 from importlib.metadata import version
@@ -17,13 +18,48 @@ from threading import RLock
 from typing import Any, Callable, Iterable, Protocol, Sequence, TypedDict, Unpack, cast, overload
 
 from triton import JITFunction, knobs
+from triton.language import core
 
-__all__ = ["Const", "Duplicated", "DuplicatedNoNeed", "autodiff", "fwddiff"]
+__all__ = ["Const", "Duplicated", "DuplicatedNoNeed", "autodiff", "fwddiff", "saved_value", "stop_gradient"]
 
 _FORWARD_MODE = "ForwardMode"
 _REVERSE_MODE = "ReverseModeCombined"
 _WRAP = "enzyme-wrap{...}"
 _OPT = "enzyme-triton-opt"
+
+
+# Ordinary Triton launches must also be able to compile annotated primals.
+# Emit markers only while tracing this thread's derivative.
+_trace_mode: ContextVar[str | None] = ContextVar("vtc_trace_mode", default=None)
+_SAVED_VALUE = "__enzyme_triton_saved_value"
+
+
+@core.builtin
+def stop_gradient(value, _semantic=None):
+    """Return a Triton value with zero derivative on this use in both AD modes."""
+    if _trace_mode.get() is None:
+        return value
+    if not isinstance(value, core.tensor) or not value.dtype.is_floating():
+        raise TypeError("stop_gradient expects a floating-point Triton value")
+    symbols = {(value.dtype,): ("__enzyme_triton_stop_gradient", value.dtype)}
+    return core.extern_elementwise("", "", [value], symbols, is_pure=True, _semantic=_semantic)
+
+
+@core.builtin
+def saved_value(value, saved, _semantic=None):
+    """Use an equivalent primal value in reverse while differentiating only value.
+
+    Both arguments must have the same floating-point Triton type and shape.
+    The caller guarantees that saved corresponds to this invocation. Ordinary
+    launches and JVPs use value. No storage or history is allocated.
+    """
+    if _trace_mode.get() != _REVERSE_MODE:
+        return value
+    if (not isinstance(value, core.tensor) or not isinstance(saved, core.tensor)
+            or not value.dtype.is_floating() or value.type != saved.type):
+        raise TypeError("saved_value expects floating-point Triton values with identical dtype and shape")
+    symbols = {(value.dtype, saved.dtype): (_SAVED_VALUE, value.dtype)}
+    return core.extern_elementwise("", "", [value, saved], symbols, is_pure=True, _semantic=_semantic)
 
 
 def _enzyme_pipeline(mode: str, *, fast_math: bool = False, post_ad: str = _OPT) -> str:
@@ -34,11 +70,8 @@ def _enzyme_pipeline(mode: str, *, fast_math: bool = False, post_ad: str = _OPT)
             options += " expand-padded-dots=true detach-attention-shift=true"
             post_ad += "{simplify-rms-jvp=true}"
         pre_ad += f"{{{options}}}"
-    passes = [pre_ad, _WRAP, "canonicalize"]
-    # Detaching the shift introduces enzyme.ignore_derivatives in either mode.
-    if mode == _REVERSE_MODE or fast_math:
-        passes.extend(("remove-unnecessary-enzyme-ops", "canonicalize"))
-    passes.append(post_ad)
+    # stop_gradient introduces enzyme.ignore_derivatives even in strict JVPs.
+    passes = [pre_ad, _WRAP, "canonicalize", "remove-unnecessary-enzyme-ops", "canonicalize", post_ad]
     if mode == _REVERSE_MODE:
         passes.extend(("lower-enzyme-triton", "canonicalize"))
     return ",".join(passes)
@@ -112,6 +145,7 @@ class _TritonOpt:
     gradient_grid: _GradientGrid | None = None
     num_stages: int = 0
     narrow_negated_dot_inputs: bool = True
+    lower_saved_values: bool = False
 
     def post_ad(self, diff_name: str, runtime_names: Sequence[str], signature: Sequence[str],
                 activities: Sequence[str]) -> str:
@@ -128,6 +162,8 @@ class _TritonOpt:
             index += 1 if activity == "enzyme_const" else 2
 
         options = [f"function={diff_name}"]
+        if self.lower_saved_values:
+            options.append("lower-saved-values=true")
         if self.noalias_args:
             options.append(f"noalias-args={','.join(map(str, self.noalias_args))}")
         if self.saved_outputs:
@@ -430,6 +466,8 @@ def _run_enzyme(mod, spec: _DiffSpec):
     wrapper, pass_arg = _build_enzyme_module(mod.str_nodebug(), entry_name, signature, spec, arg_activities)
     if spec.keep_temps:
         _write_temp_mlir(wrapper, "triton-enzyme-in-")
+    if _SAVED_VALUE in wrapper:
+        spec = replace(spec, opt=replace(spec.opt, lower_saved_values=True))
     enzyme_call = _load_enzyme()
     diff_name = _derivative_func_name(spec.mode, entry_name)
     pipeline = spec.pipeline(diff_name, signature, arg_activities).replace(_WRAP, f"enzyme-wrap{{{pass_arg}}}")
@@ -583,9 +621,11 @@ def _autodiff_pipeline(spec: _DiffSpec):
         # Triton 3.9 calls this hook with zero or five arguments, but declares four.
         hook = _compose_pipeline_hook(cast(_PipelineStagesHook | None, previous_hook), spec)
         knobs.runtime.add_stages_inspection_hook = cast(knobs.PipelineStagesHook, hook)
+        token = _trace_mode.set(spec.mode)
         try:
             yield
         finally:
+            _trace_mode.reset(token)
             knobs.runtime.add_stages_inspection_hook = previous_hook
 
 
