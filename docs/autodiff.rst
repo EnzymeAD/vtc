@@ -157,8 +157,9 @@ For a raw reverse launch with a CUDA PyTorch cotangent, pass
 ``vtc.DuplicatedNoNeed.from_seed(doutput)`` to preserve the seed and omit
 the primal output. VTC uses the seed's shape and dtype for binding and
 provides a disjoint placeholder. The derivative must leave the placeholder
-unused. VTC can borrow a disjoint, aligned, read-only seed. Otherwise it
-uses a private copy. A seed must still be independent of any gradient
+unused. VTC can borrow an aligned, read-only seed that is disjoint
+from every live derivative argument. Otherwise it uses a private copy.
+A seed must still be independent of any gradient
 buffer that the caller explicitly asks the kernel to update.
 
 For a PyTorch launcher, ``vtc.torch.autograd`` automatically tries this
@@ -177,9 +178,14 @@ the zero from a later iteration.
 
 VTC borrows a contiguous incoming cotangent only when the final
 derivative TTIR uses its pointer exclusively for address calculations
-and loads. Each launch checks alignment and disjoint storage, including
-other seeds. If either check fails, VTC uses a private copy. The caller's
-cotangent stays intact in either case. Ordinary non-atomic output stores
+and loads. Each launch checks alignment and storage overlap. An argument
+with no uses in the derivative does not require separate storage. For
+example, if a projection is linear in ``x``, you may pass its cotangent
+in both ``Duplicated(dy, dx)`` and ``DuplicatedNoNeed.from_seed(dy)``
+when ``x`` and ``dy`` have matching shape, layout and dtype. VTC can
+skip the copy if ``x`` is absent from the derivative and no live
+argument shares the seed. The caller's cotangent stays intact in either
+case. Ordinary non-atomic output stores
 must be race-free across the grid.
 
 If you have already run the forward kernel, the direct reverse launcher

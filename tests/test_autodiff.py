@@ -1052,6 +1052,40 @@ def test_reverse_borrowed_seed(fresh_triton_cache):
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+def test_borrow_seed_overlapping_unused_primal(fresh_triton_cache, monkeypatch):
+    @triton.jit
+    def project(x, scale, y, SQUARE: tl.constexpr):
+        i = tl.program_id(0) * 64 + tl.arange(0, 64)
+        a = tl.load(x + i)
+        b = tl.load(scale + i)
+        tl.store(y + i, a * b * a if SQUARE else a * b)
+
+    reverse = autodiff(project, fast_math=True, zeroed_grad_args="x")
+    seed = torch.linspace(-1, 1, 128, device="cuda")
+    before = seed.clone()
+    copies = []
+    clone = torch.Tensor.clone
+
+    def track(t, *args, **kwargs):
+        if t is seed:
+            copies.append(t)
+        return clone(t, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "clone", track)
+    # A second view can share the same allocation. Recheck all overlaps
+    # each launch, even when the derivative is cached.
+    for square, shared in [(False, False), (True, False), (False, True), (False, False)]:
+        scale = seed.view_as(seed) if shared else seed + 1
+        dx = torch.zeros_like(seed)
+        copies.clear()
+        reverse[(2,)](Duplicated(seed, dx), Const(scale), DuplicatedNoNeed.from_seed(seed), square)
+        assert len(copies) == int(square or shared)
+        assert torch.equal(seed, before)
+        torch.testing.assert_close(dx, scale * before * (2 * before if square else 1))
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
 def test_reverse_borrowed_seed_early_return(fresh_triton_cache):
     @triton.jit
     def copy_rows(x, keep, y):

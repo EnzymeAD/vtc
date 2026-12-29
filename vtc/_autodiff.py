@@ -489,10 +489,10 @@ def _record_output_uses(mod, spec: _DiffSpec, metadata) -> None:
     num_shadows = sum(activity != "enzyme_const" for activity in spec.arg_activities)
     if fn.get_num_args() != len(spec.runtime_arg_names) + num_shadows:
         raise _RequiredPrimal("Unexpected reverse derivative signature")
-    unused, saved = {}, {}
-    for i, name in outputs.items():
-        target = saved if name in spec.opt.saved_outputs else unused
-        target[fn.args(i).id()] = name
+    # Track exact derivative ABI indices. In a linear map an active
+    # primal may be completely absent from the generated kernel.
+    absent = {fn.args(i).id(): i for i in range(fn.get_num_args())}
+    saved = {fn.args(i).id(): name for i, name in outputs.items() if name in spec.opt.saved_outputs}
     candidates = {spec.runtime_arg_names[i] for i in spec.dead_shadow_args}
     readonly = {fn.args(i + 1).id(): name for i, name in outputs.items() if name in candidates}
     parents = {}
@@ -501,7 +501,7 @@ def _record_output_uses(mod, spec: _DiffSpec, metadata) -> None:
     def check_uses(op):
         for i in range(op.get_num_operands()):
             ptr = op.get_operand(i).id()
-            unused.pop(ptr, None)
+            absent.pop(ptr, None)
             if not (readonly or saved) or (i == 0 and op.get_name() == "tt.load"):
                 continue
             if i == 0 and op.get_name() in {
@@ -519,7 +519,10 @@ def _record_output_uses(mod, spec: _DiffSpec, metadata) -> None:
         if ptr in saved:
             raise RuntimeError(f"Saved output {saved[ptr]!r} is not read-only in the derivative")
         readonly.pop(ptr, None)
-    metadata["vtc_unused_outputs"] = list(unused.values())
+    metadata["vtc_unused_args"] = list(absent.values())
+    metadata["vtc_unused_outputs"] = [
+        name for i, name in outputs.items() if name not in spec.opt.saved_outputs and fn.args(i).id() in absent
+    ]
     metadata["vtc_readonly_seeds"] = list(readonly.values())
 
 
@@ -644,8 +647,9 @@ def _flatten_arg(arg: Any, configured_activity: str | None) -> tuple[Any, tuple[
 
 
 def _noalias_args(arg_names: Sequence[str], specialization, flat_args: dict[str, tuple[Any, ...]],
-                  device: int, shadow_names: Sequence[str] = ()) -> tuple[int, ...]:
-    """Return disjoint primal and candidate shadow indices for this launch."""
+                  device: int, shadow_names: Sequence[str] = (),
+                  seed_aliases: dict[int, tuple[int, ...]] | None = None) -> tuple[int, ...]:
+    """Return disjoint indices. Record overlaps for seeds we can privatize."""
     torch = sys.modules.get("torch")
     if torch is None:
         return ()
@@ -686,8 +690,14 @@ def _noalias_args(arg_names: Sequence[str], specialization, flat_args: dict[str,
     disjoint = []
     for i in candidates:
         start, end = spans[i]
-        if all(i == j or end <= lo or hi <= start for j, (lo, hi) in spans.items()):
-            disjoint.append(i)
+        aliases = tuple(j for j, (lo, hi) in spans.items() if i != j and lo < end and start < hi)
+        if aliases:
+            if seed_aliases is None or i not in seed_aliases:
+                continue
+            # from_seed can always supply an independent copy. At launch
+            # we must clone unless every overlapping argument is unused.
+            seed_aliases[i] = aliases
+        disjoint.append(i)
     return tuple(disjoint)
 
 
@@ -1002,12 +1012,16 @@ class _AutodiffKernel:
             gradients = tuple(name for name, activity in zip(arg_names, activities)
                               if activity in ("enzyme_dup", "enzyme_dupnoneed"))
         indices = ()
+        # Only inferred write-only outputs permit a private copy to
+        # establish disjointness. Saved outputs keep their strict checks.
+        seed_aliases: dict[int, tuple[int, ...]] = {
+            i: () for i, name in seeds.items() if default_reverse and name not in saved_names
+        }
         if default_reverse or outputs:
             # A store through another argument can overwrite a saved tile
             # between the forward and reverse sweeps of the same launch.
-            # TODO: Relax the disjointness check for shared read-only inputs
-            # if a benchmark loses replay here. Keep the in-place output test.
-            indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, gradients or seed_names)
+            indices = _noalias_args(arg_names, specialization, flat_args_by_name, device, gradients or seed_names,
+                                    seed_aliases)
             for index, name in outputs.items():
                 if name in saved_names:
                     if index not in indices or (name in seed_names and index + 1 not in indices):
@@ -1047,12 +1061,14 @@ class _AutodiffKernel:
         if warmup:
             return kernel
 
+        absent = getattr(kernel.metadata, "vtc_unused_args", ())
         for index, name in seeds.items():
             # The shadow inherits the aligned placeholder's specialization.
             # A contiguous view can still have an unaligned storage offset.
             placeholder, seed = flat_args_by_name[name]
             if (index not in indices or seed.data_ptr() % 16
-                    or name not in getattr(kernel.metadata, "vtc_readonly_seeds", ())):
+                    or name not in getattr(kernel.metadata, "vtc_readonly_seeds", ())
+                    or any(i not in absent for i in seed_aliases.get(index, ()))):
                 flat_args_by_name[name] = (placeholder, seed.clone())
 
         if callable(grid):
