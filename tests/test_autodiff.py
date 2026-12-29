@@ -132,15 +132,17 @@ def test_reverse_optimization_options(monkeypatch):
     assert spec.pipeline("revdiffespecialized", signature, runtime) == (
         "enzyme-triton-opt{detach-softmax-shift=true},enzyme-wrap{...},canonicalize,"
         "remove-unnecessary-enzyme-ops,canonicalize,"
-        "enzyme-triton-opt{function=revdiffespecialized tensor-core-reduce=true},"
+        "enzyme-triton-opt{function=revdiffespecialized roll-fp32-dots=true "
+        "tensor-core-reduce=true},"
         "lower-enzyme-triton,canonicalize")
     inferred = replace(spec, opt=replace(spec.opt, noalias_args=(3, 4)))
     pre, post = inferred.pipeline("revdiffespecialized", signature, runtime).split("enzyme-wrap{...}")
     assert pre == "enzyme-triton-opt{detach-softmax-shift=true},"
     assert post == (
         ",canonicalize,remove-unnecessary-enzyme-ops,canonicalize,"
-        "enzyme-triton-opt{function=revdiffespecialized noalias-args=3,4 "
-        "tensor-core-reduce=true},lower-enzyme-triton,canonicalize")
+        "enzyme-triton-opt{function=revdiffespecialized noalias-args=3,4 roll-fp32-dots=true "
+        "tensor-core-reduce=true},"
+        "lower-enzyme-triton,canonicalize")
     assert _pipeline_cache_key(spec) != _pipeline_cache_key(inferred)
 
     grid = _GradientGrid((1, 5, 7), (), (32, 1, 1))
@@ -160,6 +162,7 @@ def test_reverse_optimization_options(monkeypatch):
                 assert "narrow-negated-dot-inputs" not in pre
                 assert ("narrow-carried-dot-inputs=true" in post) == fast_math
                 assert ("widen-gradient-sums=true" in post) == fast_math
+                assert ("roll-fp32-dots=true" in post) == fast_math
                 assert ("narrow-negated-dot-inputs=true" in post) == fast_math
                 assert (f"schedule-loop-loads={depth}" in post) == fast_math
 
@@ -1636,6 +1639,49 @@ def test_reverse_atomic_dot_reduction(fresh_triton_cache):
     assert "tensor<32x32xf32> * tensor<32x32xf32>" not in ttir
     torch.testing.assert_close(dq, expected.float())
     assert torch.equal(before, seed)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+def test_tiled_fp32_dot(fresh_triton_cache):
+    @triton.jit(do_not_specialize=["width"])
+    def projection(x, w, bias, out, width):
+        row = tl.arange(0, 64)
+        k = tl.arange(0, 64)
+        ij = row[:, None] * 64 + k[None, :]
+        active = k[None, :] < width
+        a = tl.load(x + ij, active, 0.)
+        b = tl.load(w + ij, active, 0.)
+        c = tl.load(bias + ij)
+        y = tl.dot(a, tl.trans(b), c, input_precision="ieee")
+        tl.store(out + ij, y * y)
+
+    # Binary fractions keep every product and partial sum representable
+    # in FP32. Padding contains NaNs to expose a lost predicate.
+    gen = torch.Generator().manual_seed(107)
+
+    def sample():
+        return torch.randint(-8, 9, (64, 64), generator=gen).float() / 8
+
+    reverse = autodiff(projection, fast_math=True)
+    previous = None
+    grad = torch.full((64, 64), 3., device="cuda")
+    expected = grad.cpu().double()
+    for width in (41, 53):
+        x, w, c, seed = (sample() for _ in range(4))
+        x[:, width:] = w[:, width:] = float("nan")
+        bias = c.double().requires_grad_()
+        loss = (x[:, :width].double() @ w[:, :width].double().T + bias).square()
+        expected += torch.autograd.grad(loss, bias, seed.double())[0]
+        dy = seed.cuda()
+        kernel = reverse[(1,)](Const(x.cuda()), Const(w.cuda()), Duplicated(c.cuda(), grad),
+                               DuplicatedNoNeed.from_seed(dy), width, num_warps=4, num_stages=1)
+        assert previous is None or kernel is previous
+        previous = kernel
+        ttir = kernel.asm["ttir"]
+        assert "scf.for" in ttir and "tensor<64x16xf32> * tensor<16x64xf32>" in ttir
+        torch.testing.assert_close(grad.cpu(), expected.float(), rtol=0, atol=0)
+        assert torch.equal(dy.cpu(), seed)
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

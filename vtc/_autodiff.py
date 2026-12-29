@@ -202,6 +202,8 @@ class _TritonOpt:
             if widths:
                 options.append(f"width-args={','.join(widths)}")
             options.extend((f"row-width={rows.width}", f"column-tiles={rows.tiles}"))
+        if self.fast_math:
+            options.append("roll-fp32-dots=true")
         options.append("tensor-core-reduce=true")
         return f"{_OPT}{{{' '.join(options)}}}"
 

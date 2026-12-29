@@ -706,6 +706,16 @@ views into one packed allocation, VTC keeps their saved tiles. See
   This avoids three padded dots in the product rule. The change in
   accumulation order can affect both primal and tangent rounding.
 
+  In reverse mode, ``fast_math=True`` can tile a large IEEE FP32 dot over
+  the contraction dimension. Each iteration loads 16 consecutive
+  coordinates with their original masks and carries the FP32 accumulator.
+  Two projections that share a weight tile can share that load in the
+  loop. This reduces the number of straight-line multiply-add instructions
+  and live registers. The compiler keeps the FP32 inputs and visits the
+  coordinates in order. Splitting a dot can still change rounding on
+  backends that regroup partial sums. This schedule skips volatile loads,
+  intervening writes and TF32 dots.
+
   With ``fast_math=True``, the reverse CUDA pipeline can widen the
   final FP16 or BF16 sum feeding a shared FP32 gradient update. For
   example, when a parameter is cast to BF16 and broadcast over a tile,
