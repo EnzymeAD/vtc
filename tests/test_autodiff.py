@@ -1639,6 +1639,37 @@ def test_reverse_atomic_dot_reduction(fresh_triton_cache):
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
 @pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("fresh", [False, True])
+def test_reverse_grid_stride_bounds(fresh, fresh_triton_cache):
+    @triton.jit(do_not_specialize=["t", "u", "n"])
+    def copy_rows(x, out, t, u, n):
+        i = tl.program_id(0).to(tl.int64)
+        j = tl.program_id(1).to(tl.int64)
+        k = tl.program_id(2).to(tl.int64)
+        col = tl.arange(0, 32)
+        src = ((i * t + j) * u + k) * n + col
+        dst = ((i * 12 + j) * 8 + k) * n + col
+        value = tl.load(x + src, col < n, 0.)
+        tl.store(out + dst, value, col < n)
+
+    x = torch.randn((3, 11, 7, 29), device="cuda", dtype=torch.float16)
+    seed = torch.randint(-7, 8, (2, 12, 8, 29), device="cuda").to(x.dtype)
+    diff = autodiff(copy_rows, zeroed_grad_args=("x",) if fresh else ())
+    # All launches fit one power-of-two bucket. The last row or column of
+    # an oversized grid aliases the first one of its neighbor in x only.
+    for y, z in ((11, 7), (12, 7), (11, 8), (10, 6)):
+        dx = torch.full_like(x, 0 if fresh else 3)
+        expected = dx.clone()
+        rows = torch.arange(2, device="cuda")[:, None, None] * 11 + torch.arange(y, device="cuda")[:, None]
+        indices = rows * 7 + torch.arange(z, device="cuda")
+        expected.flatten(0, 2).index_add_(0, indices.flatten(), seed[:, :y, :z].flatten(0, 2))
+        kernel = diff[(2, y, z)](Duplicated(x, dx), Duplicated(torch.empty_like(seed), seed.clone()), 11, 7, 29)
+        assert ("tt.atomic_rmw" in kernel.asm["ttir"]) == (y > 11 or z > 7)
+        torch.testing.assert_close(dx, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_reverse_disjoint_loop_updates(dtype, fresh_triton_cache):
     if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():

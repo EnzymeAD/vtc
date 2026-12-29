@@ -361,6 +361,13 @@ def test_gradient_grid_facts():
     assert raw != infer((4, 2, 2), zeroed=(), disjoint={1, 4})
     assert infer((2**31 - 1,)).gradient_grid.bounds == (2**31 - 1, 1, 1)
 
+    # The gradient width is already a known stride. Grids on one
+    # side of the stride still share a key, but crossing it is unsafe.
+    small = infer((3, 43), zeroed=())
+    assert small.gradient_grid.bounds == (4, 48, 1)
+    assert small == infer((3, 48), zeroed=())
+    assert infer((3, 49), zeroed=()).gradient_grid.bounds == (4, 64, 1)
+
     for invalid in ((), (0,), (True,), (4, 1, 1, 1), (2**31,), lambda meta: (4,)):
         assert infer(invalid) == ad._TritonOpt()
     assert infer((4,), disjoint=set()) == ad._TritonOpt()

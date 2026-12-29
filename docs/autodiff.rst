@@ -314,8 +314,12 @@ supplies upper bounds on all three program axes. With ``zeroed_grad_args``
 or ``saved_output_args``, VTC resolves callable grids before specialization.
 For dense rows with a runtime stride it can supply the exact row width and column tile
 count. VTC also specializes on exact runtime i32 arguments matching
-multidimensional gradient shapes. These facts let the compiler reason
-about batch and sequence offsets. For example, if a scan visits
+multidimensional gradient shapes. These dimensions can tighten a
+power-of-two grid bound. For example, launches with 10 or 11 programs
+on an axis can share a bound of 11 if the row stride 11 already occurs
+in the specialization key. A launch with 12 programs needs a larger
+bound so the compiler can see possible overlaps. These facts let the
+compiler reason about batch and sequence offsets. For example, if a scan visits
 ``min((T + 63) // 64, cap)`` tiles, a known sequence length ``T`` can
 also establish the loop bound.
 

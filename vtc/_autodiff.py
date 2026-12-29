@@ -840,15 +840,21 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
     if rows and rows.zeroed_args == args and not (opt.saved_outputs or opt.fp32_gradient_args):
         return replace(opt, gradient_rows=rows)
 
-    # An upper bound suffices to prove a single writer.
-    bounds = tuple(min(1 << (g - 1).bit_length(), 2**31 - 1) for g in grid)
-    bounds += (1,) * (3 - len(bounds))
-    if rows:
-        bounds = (bounds[0], rows.tiles, 1)
     # Unflattening a program id and indexing a batch can use runtime shape
     # arguments. Include their exact values in the key, never the pointer.
     constants = tuple((i, value) for name, i in positions.items()
                       if type(value := flat_args[name][0]) is int and 0 < value < 2**31 and value in dimensions)
+
+    # A power-of-two bound can invent overlap when one grid axis is
+    # also a row stride. Split those buckets at dimensions already in
+    # the key. Never assume that an axis fits an extent without checking.
+    def bound(g: int) -> int:
+        limit = min(1 << (g - 1).bit_length(), 2**31 - 1)
+        return min((size for _, size in constants if g <= size < limit), default=limit)
+
+    bounds = tuple(bound(g) for g in grid) + (1,) * (3 - len(grid))
+    if rows:
+        bounds = (bounds[0], rows.tiles, 1)
     return replace(opt, gradient_rows=rows, gradient_grid=_GradientGrid(args, tuple(fresh), bounds, constants))
 
 
