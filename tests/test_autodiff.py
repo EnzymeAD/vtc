@@ -213,8 +213,8 @@ def test_forward_optimization_options():
     diff = fwddiff(kernel, fast_math=True)
     spec = _DiffSpec(diff._mode, ("X",), ("enzyme_dup",), ("X",), "test-version", None, False, opt=diff._opt)
     assert spec.pipeline("fwddiffekernel", ("*fp32",), spec.arg_activities) == (
-        "enzyme-triton-opt{detach-softmax-shift=true expand-padded-dots=true},enzyme-wrap{...},canonicalize,"
-        "remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt")
+        "enzyme-triton-opt{detach-softmax-shift=true expand-padded-dots=true detach-attention-shift=true},"
+        "enzyme-wrap{...},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt")
     with pytest.raises(ValueError, match="pass_pipeline replaces"):
         autodiff(kernel, pass_pipeline="enzyme-wrap{...}", fast_math=True)
     with pytest.raises(TypeError, match="fast_math must be a boolean"):
@@ -682,6 +682,33 @@ def test_optimized_softmax_compile(mode, fast_math, fresh_triton_cache):
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
 @pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("mode", ["ForwardMode", "ReverseModeCombined"])
+def test_fp64_sigmoid(mode, fresh_triton_cache):
+    @triton.jit
+    def sigmoid(x, y):
+        i = tl.arange(0, 128)
+        a = tl.load(x + i)
+        pos = a >= 0.
+        z = tl.exp(tl.where(pos, -a, a))
+        tl.store(y + i, tl.where(pos, 1. / (1. + z), z / (1. + z)))
+
+    # At +50 the primal rounds to one. The stable slope is still positive.
+    x = torch.tensor([-50., -3., -1., -0., 0., 1., 3., 50.], device="cuda", dtype=torch.float64).repeat(16)
+    z = torch.exp(-x.abs())
+    slope = z / (1 + z).square()
+    y, seed = torch.empty_like(x), torch.linspace(-2, 2, x.numel(), device=x.device, dtype=x.dtype)
+    derivative = torch.zeros_like(x)
+    diff = autodiff(sigmoid, mode=mode, fast_math=True)
+    dx, dy = (seed, derivative) if mode == "ForwardMode" else (derivative, seed.clone())
+    binary = diff[(1,)](Duplicated(x, dx), Duplicated(y, dy))
+    torch.testing.assert_close(y, torch.sigmoid(x), rtol=2e-14, atol=0.)
+    torch.testing.assert_close(derivative, seed * slope, rtol=2e-14, atol=0.)
+    assert binary.asm["ttir"].count("math.exp ") == 1
+    assert binary.asm["ttir"].count("arith.divf ") == 1
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
 @pytest.mark.parametrize("width, fast_math", [(2, False), (2, True), (3, True), (8, True)])
 def test_forward_padded_dot(width, fast_math, fresh_triton_cache):
     @triton.jit
@@ -708,6 +735,69 @@ def test_forward_padded_dot(width, fast_math, fresh_triton_cache):
     torch.testing.assert_close(out, ref.float())
     torch.testing.assert_close(dout, dref.float())
     assert binary.asm["ttir"].count("tt.dot ") == (0 if fast_math and width <= 4 else 3)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("fast_math, active_mass", [(False, False), (True, False), (True, True)])
+def test_forward_online_attention(fast_math, active_mass, fresh_triton_cache):
+    @triton.jit
+    def attention(x, v, offsets, out, lse, raw_mass):
+        r = tl.arange(0, 16)
+        peak = tl.full((16,), -float("inf"), tl.float32)
+        mass = tl.full((16,), 0., tl.float32)
+        acc = tl.full((16, 16), 0., tl.float32)
+        i = 0
+        while i < 3:
+            j = tl.load(offsets + i)
+            end = tl.load(offsets + i + 1)
+            while j < end:
+                k = j + tl.arange(0, 16)
+                s = tl.load(x + r[:, None] * 48 + k[None, :])
+                tile = tl.load(v + k[:, None] * 16 + r[None, :])
+                valid = (r[:, None] > 1) | ((r[:, None] == 1) & (k[None, :] >= 16))
+                s = tl.where(valid, s, -float("inf"))
+                high = tl.maximum(peak, tl.max(s, 1))
+                shift = tl.where(high == -float("inf"), 0., high)
+                alpha = tl.exp(peak - shift)
+                p = tl.exp(s - shift[:, None])
+                acc = tl.dot(p.to(tl.float16), tile, acc * alpha[:, None])
+                mass = mass * alpha + tl.sum(p, 1)
+                peak = high
+                j += 16
+            i += 1
+        safe = tl.where(mass == 0., 1., mass)
+        tl.store(out + r[:, None] * 16 + r[None, :], acc * (1. / safe)[:, None])
+        tl.store(lse + r, peak + tl.log(safe))
+        tl.store(raw_mass + r, mass)
+
+    # Include an empty interval, a fully masked row and an empty first tile.
+    torch.manual_seed(42)
+    offsets = torch.tensor([0, 16, 16, 48], device="cuda", dtype=torch.int32)
+    x, dx = torch.randn(2, 16, 48, device="cuda")
+    v, dv = torch.randn(2, 48, 16, device="cuda", dtype=torch.float16)
+    y, dy = torch.empty(2, 16, 16, device="cuda")
+    lse, dlse, mass, dmass = torch.empty(4, 16, device="cuda")
+    dest = Duplicated(mass, dmass) if active_mass else Const(mass)
+    binary = fwddiff(attention, fast_math=fast_math)[(1,)](
+        Duplicated(x, dx), Duplicated(v, dv), Const(offsets), Duplicated(y, dy), Duplicated(lse, dlse), dest)
+    assert binary.asm["ttir"].count('"tt.reduce"') == (3 if fast_math and not active_mass else 5)
+
+    s = x.double()
+    s[0] = -torch.inf
+    s[1, :16] = -torch.inf
+    peak, index = s.max(1, keepdim=True)
+    w = (s - peak).exp().nan_to_num()
+    p = s.softmax(1).nan_to_num()
+    dlog = (p * dx).sum(1)
+    dp = p * (dx - dlog[:, None])
+    torch.testing.assert_close(y, (p @ v.double()).float(), atol=5e-4, rtol=1e-3)
+    torch.testing.assert_close(dy, (dp @ v.double() + p @ dv.double()).float(), atol=1e-3, rtol=2e-3)
+    torch.testing.assert_close(lse, s.logsumexp(1).float())
+    torch.testing.assert_close(dlse[1:], dlog[1:].float())
+    torch.testing.assert_close(mass, w.sum(1).float())
+    if active_mass:
+        torch.testing.assert_close(dmass, (w * (dx - dx.gather(1, index))).sum(1).float())
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

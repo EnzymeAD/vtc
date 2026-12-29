@@ -505,6 +505,19 @@ views into one packed allocation, VTC keeps their saved tiles. See
   running mass must only feed the normalization. A separately returned
   maximum keeps its own derivative.
 
+  In online attention, forward mode can omit the derivative of the
+  running maximum when it rescales the weighted sum and the mass by
+  the same factor. The outputs must normalize by that mass, optionally
+  also computing log-sum-exp. Empty tiles need a guard against subtracting
+  two negative infinities. A write-only ``Const`` output can receive the
+  raw mass. Use ``Duplicated`` to request its tangent and keep the shift
+  derivative. Rounding weights to FP16 or BF16 can change the tangent.
+
+  Both modes can share an exponential and a reciprocal between a stable
+  FP64 sigmoid and its derivative. For ``z = exp(-abs(x))``, the slope
+  is ``z / (1 + z)**2``, even when the primal rounds to one. Multiplying
+  by the reciprocal can change the rounding of the primal.
+
   Before forward AD, ``fast_math=True`` can expand an IEEE FP32 dot into
   outer products when both operands load the same one to four coordinates
   along the contraction axis and zero-mask at least three quarters of it.

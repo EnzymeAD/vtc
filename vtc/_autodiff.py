@@ -31,7 +31,7 @@ def _enzyme_pipeline(mode: str, *, fast_math: bool = False, post_ad: str = _OPT)
     if fast_math:
         options = "detach-softmax-shift=true"
         if mode == _FORWARD_MODE:
-            options += " expand-padded-dots=true"
+            options += " expand-padded-dots=true detach-attention-shift=true"
         pre_ad += f"{{{options}}}"
     passes = [pre_ad, _WRAP, "canonicalize"]
     # Detaching the shift introduces enzyme.ignore_derivatives in either mode.
@@ -412,15 +412,21 @@ def _differentiate_ttir_module(mod, spec: _DiffSpec):
 def _run_enzyme(mod, spec: _DiffSpec):
     from triton._C.libtriton import ir  # pyright: ignore[reportAttributeAccessIssue]
 
-    ttir = mod.str_nodebug()
     entry_name = mod.get_entry_func_name()
-    signature = mod.get_function_signature(mod.get_function(entry_name))
+    entry = mod.get_function(entry_name)
+    signature = mod.get_function_signature(entry)
     activity_by_name = dict(zip(spec.arg_names, spec.arg_activities))
     try:
         arg_activities = tuple(activity_by_name[name] for name in spec.runtime_arg_names)
     except KeyError as exc:
         raise RuntimeError(f"Missing Triton autodiff activity for kernel argument {exc.args[0]!r}") from exc
-    wrapper, pass_arg = _build_enzyme_module(ttir, entry_name, signature, spec, arg_activities)
+    # The pre-AD pass runs before enzyme-wrap sees the activities. An
+    # attention kernel may store the raw mass if its tangent is unobserved.
+    if spec.pass_pipeline is None and spec.mode == _FORWARD_MODE and spec.opt.fast_math:
+        for i, (ty, activity) in enumerate(zip(signature, arg_activities)):
+            if activity == "enzyme_const" and _is_pointer_signature_type(ty):
+                entry.set_arg_attr(i, "enzymexla_tt_ext.primal_only", 1)
+    wrapper, pass_arg = _build_enzyme_module(mod.str_nodebug(), entry_name, signature, spec, arg_activities)
     if spec.keep_temps:
         _write_temp_mlir(wrapper, "triton-enzyme-in-")
     enzyme_call = _load_enzyme()
@@ -1146,12 +1152,14 @@ def autodiff(
     This can change rounding independently of ``fast_math``.
     Use ``fast_math=True`` for finite softmax or log-softmax inputs to
     detach a shared maximum and differentiate matched FP32 log-softmax
-    from its normalized result. In reverse mode it can also round an FP32
-    loop variable to FP16 or BF16 when used as a gradient dot input, and
-    recover negated FP16 or BF16 dot operands. The loop variable and dot
-    accumulator stay FP32. It also groups independent
-    loads across iterations of eligible recurrent loops according to Triton's
-    ``num_stages`` setting. These optimizations can change derivative rounding.
+    from its normalized result. A stable FP64 sigmoid can share a reciprocal
+    with its derivative, which can change primal rounding. In reverse mode
+    it can also round an FP32 loop variable to FP16 or BF16 when used as a
+    gradient dot input, and recover negated FP16 or BF16 dot operands.
+    The loop variable and dot accumulator stay FP32. Reverse mode can also
+    schedule independent loads across iterations of eligible recurrent loops
+    using Triton's ``num_stages``. These optimizations can change derivative
+    rounding.
     Reverse mode automatically reloads eligible read-only tiles from disjoint
     CUDA PyTorch tensors.
     Inputs sharing storage retain their saved tiles.
@@ -1210,7 +1218,8 @@ def fwddiff(kernel: JITFunction[Any] | None = None,
     Use ``Duplicated(primal, tangent)`` for each active argument.
     This accepts the same ``strong_zero``, ``fast_math`` and ``pass_pipeline``
     options as ``autodiff``. With ``fast_math=True``, short zero-padded FP32
-    dots can expand into outer products before AD. Both the primal and
-    tangent can round differently.
+    dots can expand into outer products before AD. Online attention can
+    drop cancelling shift derivatives when the raw mass has no requested
+    tangent. Both the primal and tangent can round differently.
     """
     return autodiff(kernel, mode=_FORWARD_MODE, **kwargs)
