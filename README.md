@@ -35,9 +35,13 @@ CUDA PyTorch storage. Views sharing an allocation keep their saved tiles.
 For shared FP32 gradients such as LayerNorm and RMSNorm weights, reverse AD
 also sums contributions along a broadcast axis before the atomic add by
 default. Other programs can still update the same feature.
-Matched dot reductions, including contributions to gradient atomic adds,
-use FP16 or BF16 operands and FP32 dot accumulation. The gradient buffer
-keeps its original type. Check the [precision and rounding limits](docs/autodiff.rst#per-kernel-optimization-options).
+For an FP16 or BF16 input, pass `vtc.Duplicated(x, dx)` with an FP32
+CUDA gradient to accumulate in FP32 without copying the input. Match
+shape and element strides and use aligned, disjoint storage. See
+[gradient precision](examples/gradient_precision.py).
+Matched dot reductions, including contributions to gradient atomic adds
+and TMA reductions, use FP16 or BF16 operands and FP32 dot accumulation.
+The destination determines the precision of the final update. Check the [precision and rounding limits](docs/autodiff.rst#per-kernel-optimization-options).
 Set `fast_math=True` to treat a shared softmax or log-softmax maximum as
 constant during AD. For FP32 log-softmax the derivative then uses the
 normalized log probabilities directly. In reverse mode a gradient dot

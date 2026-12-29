@@ -2011,3 +2011,78 @@ def test_saved_value_reuses_only_primal(vector, fresh_triton_cache):
         assert "tt.reduce" not in binary.asm["ttir"]
         jvp[(1,)](Duplicated(x, torch.ones_like(x)), Duplicated(cache, dc), Duplicated(y, dy), vector)
         torch.testing.assert_close(dy, 2 * cache * (2 if vector else 64))
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fp32_input_accumulation(dtype, fresh_triton_cache):
+    @triton.jit
+    def shared(w, out, BLOCK: tl.constexpr):
+        row = tl.program_id(0)
+        col = tl.arange(0, BLOCK)
+        a = tl.load(w + col).to(tl.float32)
+        tl.store(out + row * BLOCK + col, a * 1.0003)
+
+    reverse = autodiff(shared, fast_math=True)
+    w = torch.linspace(-1, 1, 64, device="cuda", dtype=dtype)
+    seed = torch.arange(8 * 64, device="cuda", dtype=torch.float32).reshape(8, 64) / 512
+    dw = torch.full_like(w, 0.125, dtype=torch.float32)
+    expect = dw + seed.sum(0) * 1.0003
+    for dy in (seed, torch.zeros_like(seed)):
+        k = reverse[lambda meta: (8,)](Duplicated(w, dw), DuplicatedNoNeed.from_seed(dy), 64)
+        assert k.src.signature[1] == "*fp32"
+        assert "tt.ptr<f32>" in next(l for l in k.asm["ttir"].splitlines() if "tt.atomic_rmw" in l)
+        torch.testing.assert_close(dw, expect, atol=1.e-6, rtol=1.e-6)
+    # The narrower specialization has its own executable and launch signature.
+    narrow = torch.zeros_like(w)
+    k = reverse[(8,)](Duplicated(w, narrow), DuplicatedNoNeed.from_seed(seed), 64)
+    assert k.src.signature[1] == k.src.signature[0]
+    torch.testing.assert_close(narrow.float(), seed.sum(0) * 1.0003, atol=0.02, rtol=0.01)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+def test_fp32_gradient_rejects_unsafe_pairs(fresh_triton_cache):
+    @triton.jit
+    def copy(x, y):
+        i = tl.arange(0, 64)
+        tl.store(y + i, tl.load(x + i))
+
+    x = torch.ones(64, dtype=torch.float16, device="cuda")
+    y, dy = x.clone(), x.clone()
+    wide = x.float()
+    with pytest.raises(TypeError, match="Unsupported derivative dtype"):
+        fwddiff(copy)[(1,)](Duplicated(x, wide), Duplicated(y, dy))
+    with pytest.raises(TypeError, match="Unsupported derivative dtype"):
+        autodiff(copy)[(1,)](Duplicated(x, wide.double()), Duplicated(y, dy))
+    with pytest.raises(ValueError, match="shape and element strides"):
+        autodiff(copy)[(1,)](Duplicated(x, wide[:31]), Duplicated(y, dy))
+    with pytest.raises(ValueError, match="aligned, disjoint"):
+        autodiff(copy)[(1,)](Duplicated(x, wide), Duplicated(wide, wide.clone()))
+    with pytest.raises(TypeError, match="Unsupported derivative dtype"):
+        autodiff(copy)[(1,)](Duplicated(x, x.clone()), DuplicatedNoNeed(y, wide))
+    with pytest.raises(RuntimeError, match="requires additive input gradients"):
+        autodiff(copy)[(1,)](Duplicated(x, x.clone()), Duplicated(y, wide))
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+def test_fp32_descriptor_accumulation(fresh_triton_cache):
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("TMA requires Hopper or later")
+
+    @triton.jit
+    def scale(x, out):
+        pid = tl.program_id(0)
+        src = tl.make_tensor_descriptor(x, [16, 16], [16, 1], [16, 16])
+        dst = tl.make_tensor_descriptor(out, [128, 16], [16, 1], [16, 16])
+        a = src.load([0, 0]).to(tl.float32)
+        dst.store([pid * 16, 0], a * 1.003)
+
+    x = torch.randn(16, 16, dtype=torch.bfloat16, device="cuda")
+    dx = torch.zeros_like(x, dtype=torch.float32)
+    seed = torch.arange(128 * 16, device="cuda", dtype=torch.float32).reshape(128, 16) / 2048
+    vjp = autodiff(scale, fast_math=True)
+    for dy in (seed, torch.zeros_like(seed)):
+        kernel = vjp[(8,)](Duplicated(x, dx), DuplicatedNoNeed.from_seed(dy))
+        update = next(l for l in kernel.asm["ttir"].splitlines() if "tt.descriptor_reduce add" in l)
+        assert "!tt.tensordesc<16x16xf32>" in update
+        torch.testing.assert_close(dx, seed.view(8, 16, 16).sum(0) * 1.003, atol=1.e-6, rtol=1.e-6)

@@ -272,11 +272,39 @@ derivative still reduces the incoming gradient across the row.
 
 The caller is responsible for matching the inputs, specialization, grid
 and output contents of the forward. VTC cannot check for stale values.
-Use separate CUDA PyTorch storage for each saved output and seed. Active
-pairs must be contiguous with matching shape and dtype. A saved argument
+Use separate CUDA PyTorch storage for each saved output and seed. Active saved
+output pairs must be contiguous with matching shape and dtype. A saved argument
 must be a write-only output of the primal. In-place updates, reads and
 pointer escapes are unsupported. Use the direct launcher for this API.
 ``vtc.torch.autograd`` supplies output placeholders to its reverse binder.
+
+Gradient precision
+------------------
+
+For a read-only CUDA PyTorch input in FP16 or BF16 you can provide
+an FP32 destination directly. The default reverse pipeline infers the
+gradient precision from the second tensor in ``Duplicated``.
+
+.. code-block:: python
+
+   dw = torch.zeros_like(w, dtype=torch.float32)
+   reverse[grid](vtc.Duplicated(w, dw), vtc.DuplicatedNoNeed.from_seed(dy), width)
+   grad = dw.to(w.dtype)  # only if the caller wants a narrow result
+
+This keeps input loads in the original precision. Additive pointer and
+tensor descriptor updates accumulate in FP32 across programs. The
+compiler can also remove a final cast back to the input dtype on the way
+to the update. With ``fast_math=True``, a matched local broadcast sum
+can accumulate in FP32. The precision of other intermediate operations
+still depends on the primal and its derivative.
+
+Use the same shape and element strides for both tensors. The destination
+must be 16-byte aligned in disjoint storage. VTC rejects unsupported
+accesses such as reading a seed through the widened pointer, using an
+atomic result, or passing the pointer to an unknown operation. JVPs,
+output seeds and custom pipelines require matching types. The ordinary
+accumulation and ``zeroed_grad_args`` rules apply. See
+``examples/gradient_precision.py`` for an accumulation across two launches.
 
 On CUDA, VTC checks PyTorch gradient buffers for disjoint storage before
 specializing the post-AD ``enzyme-triton-opt`` pass. For a tuple grid, VTC
@@ -373,7 +401,11 @@ when the pullback needs it. For example, a loop that sums squared tiles can
 read each tile again in reverse order, avoiding a copy in global scratch.
 This optimization is called replay. If the loop transposed the tile or
 rounded it from FP32 to BF16, the reverse sweep repeats those operations
-in the same order.
+in the same order. A widened tile can also be centered on a mean loaded
+from a second, independently verified immutable input. A read guarded
+by a loop-invariant condition can be replayed inside the same branch
+when forward and reverse have matching guards. Replay never turns such
+a conditional read into an unconditional one.
 
 On targets with tensor memory acceleration, reverse mode can also replay
 tiles loaded through ``tl.make_tensor_descriptor``. Pass the ordinary
@@ -515,8 +547,10 @@ addition uses the FP32 result directly. A diagonal dot that initializes
 a reduction also adds any existing gradient in FP32.
 
 With the CUDA gradient information described above, the pass also
-matches dot contributions to relaxed atomic adds before checking for
-single writers. For an FP32 destination, one or two matched dots can
+matches dot contributions to relaxed atomic adds and additive tensor
+descriptor reductions before checking for single writers. It can follow
+an inverse transpose on a weight gradient. For an FP32 destination,
+one or two matched dots can
 feed the update directly in FP32. For an FP16 or BF16 destination,
 the final conversion stays in place. In a recurrent scan, two products
 such as ``state @ V.T`` and ``scale * (K.T @ state)`` can use a rounded

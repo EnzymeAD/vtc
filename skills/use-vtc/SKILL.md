@@ -97,6 +97,13 @@ Keep `expr` as the differentiable primal and check the supplied value
 on a fresh call. The derivative follows only `expr`. See
 `examples/saved_value.py`.
 
+For an FP16 or BF16 read-only CUDA input, pass an FP32 PyTorch gradient
+in `vtc.Duplicated(x, dx)` to accumulate contributions across programs.
+Use matching shape and element strides, a 16-byte aligned destination,
+disjoint storage and the default reverse pipeline. Keep output seeds and
+JVP tangents in their primal dtype. Check both fresh and accumulated
+gradients as in `examples/gradient_precision.py`.
+
 ## Verify the requested operator
 
 Compare outputs and each requested derivative to the original or a PyTorch

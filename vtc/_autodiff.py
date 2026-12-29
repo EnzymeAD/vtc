@@ -146,6 +146,7 @@ class _TritonOpt:
     num_stages: int = 0
     narrow_negated_dot_inputs: bool = True
     lower_saved_values: bool = False
+    fp32_gradient_args: tuple[int, ...] = ()
 
     def post_ad(self, diff_name: str, runtime_names: Sequence[str], signature: Sequence[str],
                 activities: Sequence[str]) -> str:
@@ -164,6 +165,8 @@ class _TritonOpt:
         options = [f"function={diff_name}"]
         if self.lower_saved_values:
             options.append("lower-saved-values=true")
+        if self.fp32_gradient_args:
+            options.append(f"fp32-gradient-args={','.join(map(str, self.fp32_gradient_args))}")
         if self.noalias_args:
             options.append(f"noalias-args={','.join(map(str, self.noalias_args))}")
         if self.saved_outputs:
@@ -769,6 +772,30 @@ def _gradient_rows(grid, positions: dict[str, int], flat_args: dict[str, tuple[A
     return _GradientRows(tuple(widths), width_args, width, grid[1] if len(grid) > 1 else 1)
 
 
+def _fp32_gradients(spec: _DiffSpec, flat_args: dict[str, tuple[Any, ...]]) -> tuple[int, ...]:
+    """Identify explicit FP32 destinations in the specialized derivative ABI."""
+    wide = []
+    index = 0
+    for name in spec.runtime_arg_names:
+        pair = flat_args[name]
+        if (len(pair) == 2 and hasattr(pair[0], "dtype") and hasattr(pair[1], "dtype")
+                and pair[0].dtype != pair[1].dtype):
+            import torch
+
+            x, dx = pair
+            if (spec.mode != _REVERSE_MODE or spec.pass_pipeline is not None
+                    or not isinstance(x, torch.Tensor) or not isinstance(dx, torch.Tensor)
+                    or x.dtype not in (torch.float16, torch.bfloat16) or dx.dtype != torch.float32
+                    or index in spec.output_args()):
+                raise TypeError(f"Unsupported derivative dtype for {name!r}. Only FP16 or BF16 reverse inputs "
+                                "can use an FP32 gradient with the default pipeline")
+            if x.shape != dx.shape or x.stride() != dx.stride():
+                raise ValueError(f"FP32 gradient for {name!r} requires the same shape and element strides")
+            wide.append(index + 1)
+        index += len(pair)
+    return tuple(wide)
+
+
 def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_args: dict[str, tuple[Any, ...]],
                       zeroed: tuple[str, ...], shadows: set[int], *, capability: int = 80) -> _TritonOpt:
     """Specialize only on verified disjoint gradient pointers and launch facts."""
@@ -785,8 +812,8 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
         if shadow not in shadows:
             continue
         x, dx = flat_args[name]
-        # The shadow inherits the primal's TTIR type and alignment attributes.
-        if dx.dtype != x.dtype or dx.data_ptr() % 16:
+        # A widened pointer inherits the primal's alignment requirements.
+        if (dx.dtype != x.dtype and shadow not in opt.fp32_gradient_args) or dx.data_ptr() % 16:
             continue
         if name in zeroed:
             # The TTIR can address storage outside the tensor view.
@@ -807,7 +834,7 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
     # Preserve the runtime row proof even when another gradient uses a
     # different layout. Reuse the row-only specialization when sufficient.
     rows = _gradient_rows(grid, positions, flat_args, zeroed, tuple(fresh))
-    if rows and rows.zeroed_args == args and not opt.saved_outputs:
+    if rows and rows.zeroed_args == args and not (opt.saved_outputs or opt.fp32_gradient_args):
         return replace(opt, gradient_rows=rows)
 
     # An upper bound suffices to prove a single writer.
@@ -959,6 +986,7 @@ class _AutodiffKernel:
         kernel,
         activity_by_name: dict[str, str],
         expected_runtime_arg_names: tuple[str, ...],
+        fp32_gradient_args: tuple[int, ...] = (),
     ) -> tuple[str, ...]:
         primal_signature = getattr(kernel.src, "_triton_autodiff_primal_signature", None)
         if primal_signature is None:
@@ -974,7 +1002,7 @@ class _AutodiffKernel:
             activity = activity_by_name[name]
             expanded.append(ty)
             if activity != "enzyme_const":
-                expanded.append(ty)
+                expanded.append("*fp32" if len(expanded) in fp32_gradient_args else ty)
         runtime_arg_names = tuple(runtime_arg_names)
         if runtime_arg_names != expected_runtime_arg_names:
             raise RuntimeError("Triton autodiff specialization mismatch between the JIT binder and compiled source: "
@@ -1040,12 +1068,15 @@ class _AutodiffKernel:
             # Enzyme indexes primal arguments after constexpr specialization.
             dead_shadow_args=tuple(i for i, name in enumerate(runtime_arg_names) if name in seed_names),
         )
+        wide = _fp32_gradients(spec, flat_args_by_name)
+        if wide:
+            spec = replace(spec, opt=replace(spec.opt, fp32_gradient_args=wide))
         outputs = spec.output_args()
         unused = {i: name for i, name in outputs.items() if name not in saved_names}
         seeds = {i + 1: name for i, name in outputs.items() if name in seed_names}
         gradients = ()
         default_reverse = self._mode == _REVERSE_MODE and self._pass_pipeline is None
-        if (self._opt.zeroed_grad_args or saved_names) and callable(grid):
+        if (self._opt.zeroed_grad_args or saved_names or wide) and callable(grid):
             # Use the same launch bounds for the single-writer proof and execution.
             grid = grid(bound_args)
         if default_reverse and type(grid) is tuple:
@@ -1093,12 +1124,16 @@ class _AutodiffKernel:
                 if replay:
                     spec = replace(spec, opt=replace(spec.opt, noalias_args=replay))
 
+        if wide:
+            proof = spec.opt.gradient_grid
+            if proof is None or not set(wide).issubset(proof.args):
+                raise ValueError("FP32 gradients require aligned, disjoint CUDA tensor storage and a valid grid")
         kernel = self._compile_derivative(spec, device, grid, compile_args, compile_kwargs)
         for name in unused.values():
             if name not in getattr(kernel.metadata, "vtc_unused_outputs", ()):
                 raise _RequiredPrimal(f"DuplicatedNoNeed output {name!r} is still used by the derivative")
         activity_by_name = dict(zip(arg_names, activities))
-        runtime_arg_names = self._patch_launcher_signature(kernel, activity_by_name, runtime_arg_names)
+        runtime_arg_names = self._patch_launcher_signature(kernel, activity_by_name, runtime_arg_names, wide)
 
         if warmup:
             return kernel
@@ -1184,6 +1219,9 @@ def autodiff(
     Use this function as a decorator or pass a JIT kernel directly.
     The mode must be ``ForwardMode`` or ``ReverseModeCombined``.
     In reverse mode, use ``Duplicated(primal, gradient)`` for each active pointer.
+    A CUDA PyTorch FP16 or BF16 input may have an FP32 gradient with
+    matching shape and element strides in the default reverse pipeline.
+    Use separate, aligned storage. Only additive updates are supported.
     Use ``DuplicatedNoNeed(output, seed)`` for a disjoint write-only output
     if you only need its gradient. The compiler omits its primal stores.
     Use ``DuplicatedNoNeed.from_seed(seed)`` to preserve a CUDA PyTorch
