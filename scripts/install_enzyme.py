@@ -11,8 +11,8 @@ import tomllib
 
 
 REPOSITORY = "https://github.com/EnzymeAD/Enzyme-JAX.git"
-WHEEL_TAG = "vtc/wheel/0.0.10+vtc.fae117104.716ea82b7"
-REVISION = "ba28ac2614306c64dd58459b0540bc44a4439510"
+WHEEL_TAG = "vtc/wheel/0.0.10+vtc.77c9f7192.716ea82b7"
+REVISION = "e9f32f2ba682dbeac121425ba20d97f5a9def5c3"
 ROOT = Path(__file__).resolve().parents[1]
 
 
