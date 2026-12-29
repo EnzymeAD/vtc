@@ -728,6 +728,14 @@ views into one packed allocation, VTC keeps their saved tiles. See
   both sweeps and no reverse use of the original values outside the
   matched expression. It adds no scratch space or caller arguments.
 
+  A uniformly scaled difference of two probability rows sums to zero
+  in real arithmetic. With ``fast_math=True``, reverse mode can drop the
+  corresponding log-softmax normalization correction. It checks both
+  stable normalizations and requires a scalar scale across the full
+  support of both rows. A seed mask must match both loads with negative
+  infinity padding. This assumes finite active logits and permits
+  different rounding. A partial-row loss still needs its correction.
+
   With ``fast_math=True``, the reverse CUDA pipeline can widen the
   final FP16 or BF16 sum feeding a shared FP32 gradient update. For
   example, when a parameter is cast to BF16 and broadcast over a tile,

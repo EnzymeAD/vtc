@@ -133,7 +133,7 @@ def test_reverse_optimization_options(monkeypatch):
         "enzyme-triton-opt{detach-softmax-shift=true},enzyme-wrap{...},canonicalize,"
         "remove-unnecessary-enzyme-ops,canonicalize,"
         "enzyme-triton-opt{function=revdiffespecialized roll-fp32-dots=true cache-primal-exp=true "
-        "tensor-core-reduce=true},"
+        "fold-zero-sum-projections=true tensor-core-reduce=true},"
         "lower-enzyme-triton,canonicalize")
     inferred = replace(spec, opt=replace(spec.opt, noalias_args=(3, 4)))
     pre, post = inferred.pipeline("revdiffespecialized", signature, runtime).split("enzyme-wrap{...}")
@@ -141,7 +141,7 @@ def test_reverse_optimization_options(monkeypatch):
     assert post == (
         ",canonicalize,remove-unnecessary-enzyme-ops,canonicalize,"
         "enzyme-triton-opt{function=revdiffespecialized noalias-args=3,4 roll-fp32-dots=true "
-        "cache-primal-exp=true tensor-core-reduce=true},"
+        "cache-primal-exp=true fold-zero-sum-projections=true tensor-core-reduce=true},"
         "lower-enzyme-triton,canonicalize")
     assert _pipeline_cache_key(spec) != _pipeline_cache_key(inferred)
 
@@ -164,6 +164,7 @@ def test_reverse_optimization_options(monkeypatch):
                 assert ("widen-gradient-sums=true" in post) == fast_math
                 assert ("roll-fp32-dots=true" in post) == fast_math
                 assert ("cache-primal-exp=true" in post) == fast_math
+                assert ("fold-zero-sum-projections=true" in post) == fast_math
                 assert ("narrow-negated-dot-inputs=true" in post) == fast_math
                 assert (f"schedule-loop-loads={depth}" in post) == fast_math
 
@@ -1770,6 +1771,56 @@ def test_borrow_seed_across_early_return(dtype, fresh_triton_cache):
         assert kernel.metadata.vtc_readonly_seeds == ["y"]
         assert torch.equal(dy, incoming)
         valid.logical_not_()
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("partial", [False, True])
+def test_probability_difference_projection(partial, fresh_triton_cache):
+    @triton.jit(do_not_specialize=["n"])
+    def contrast(x, y, out, n, PARTIAL: tl.constexpr):
+        row = tl.program_id(0)
+        c = tl.arange(0, 64)
+        i = row * 64 + c
+        visible = c < n
+        a = tl.load(x + i, visible, -float("inf"))
+        b = tl.load(y + i, visible, -float("inf"))
+        u = a - tl.max(a, 0)
+        v = b - tl.max(b, 0)
+        p = u - tl.log(tl.sum(tl.exp(u), 0))
+        q = v - tl.log(tl.sum(tl.exp(v), 0))
+        w = vtc.stop_gradient(tl.exp(p) - tl.exp(q))
+        use = (c < 9) if PARTIAL else visible
+        tl.store(out + row, tl.sum(tl.where(use, w * (p - q), 0.), 0))
+
+    # The normalization corrections are nonzero when the objective
+    # uses just a prefix of the probability row. Include ties, a large
+    # constant offset and a non-power-of-two masked tail.
+    gen = torch.Generator().manual_seed(115)
+    n = 51
+    x, y = (torch.randn((4, 64), generator=gen) for _ in range(2))
+    x[0, :2] = y[0, 4:6] = 12.
+    x[1] += 1.e7
+    y[1] -= 1.e7
+    x[:, n:] = y[:, n:] = float("nan")
+    seed = torch.tensor([1.5, -0.75, 0., -2.])
+    a, b = (t[:, :n].double().requires_grad_() for t in (x, y))
+    u, v = a.log_softmax(1), b.log_softmax(1)
+    w = (u.exp() - v.exp()).detach()
+    ref = (w * (u - v))[:, :9 if partial else n].sum(1)
+    gx, gy = torch.autograd.grad(ref, (a, b), seed.double())
+    dx, dy = (torch.full_like(x, t, device="cuda") for t in (1., -2.))
+    upstream = seed.cuda()
+    reverse = autodiff(contrast, fast_math=True)
+    kernel = reverse[(4,)](Duplicated(x.cuda(), dx), Duplicated(y.cuda(), dy),
+                           DuplicatedNoNeed.from_seed(upstream), n, partial)
+    expected_x, expected_y = torch.ones_like(x), torch.full_like(y, -2.)
+    expected_x[:, :n] += gx.float()
+    expected_y[:, :n] += gy.float()
+    torch.testing.assert_close(dx.cpu(), expected_x, rtol=3e-6, atol=2e-6)
+    torch.testing.assert_close(dy.cpu(), expected_y, rtol=3e-6, atol=2e-6)
+    assert torch.equal(upstream.cpu(), seed)
+    assert kernel.asm["ttir"].count('"tt.reduce"') == (6 if partial else 4)
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
