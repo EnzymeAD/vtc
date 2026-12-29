@@ -172,7 +172,9 @@ class _TritonOpt:
         if self.saved_outputs:
             options.append(f"saved-output-args={','.join(pointers[name] for name in self.saved_outputs)}")
             if self.fast_math:
-                options.extend(("reuse-saved-lse=true", "reuse-saved-rsqrt=true"))
+                options.append("reuse-saved-lse=true")
+        if self.fast_math and (self.saved_outputs or self.lower_saved_values):
+            options.append("reuse-saved-rsqrt=true")
         rows, grid = self.gradient_rows, self.gradient_grid
         if grid:
             options.append(f"gradient-args={','.join(map(str, grid.args))}")

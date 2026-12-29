@@ -201,7 +201,9 @@ Use ``vtc.saved_value(expr, saved)`` when an equivalent value of a
 specific expression is already available. The reverse kernel uses
 ``saved`` as the primal result and propagates the incoming gradient
 through ``expr`` only. It can remove a reduction whose inputs are no
-longer needed. This operation allocates no storage. An ordinary Triton
+longer needed. With ``fast_math=True``, a saved FP32 ``rsqrt`` can also
+supply the derivative in a loop, avoiding a separate variance history.
+The annotation allocates no storage. An ordinary Triton
 launch and a JVP evaluate ``expr``. Both arguments must have the same
 floating-point type and shape. As with any function call, both argument
 expressions must be valid for the executed path. In particular, guard

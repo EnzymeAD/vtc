@@ -2086,3 +2086,36 @@ def test_fp32_descriptor_accumulation(fresh_triton_cache):
         update = next(l for l in kernel.asm["ttir"].splitlines() if "tt.descriptor_reduce add" in l)
         assert "!tt.tensordesc<16x16xf32>" in update
         torch.testing.assert_close(dx, seed.view(8, 16, 16).sum(0) * 1.003, atol=1.e-6, rtol=1.e-6)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.parametrize("rows", [1, 4])
+def test_saved_rsqrt_replays_normalized_rows(rows, fresh_triton_cache):
+    @triton.jit
+    def norm(x, y, means, rstd, ROWS: tl.constexpr, WIDTH: tl.constexpr):
+        col = tl.arange(0, WIDTH)
+        for i in range(ROWS):
+            row = tl.program_id(0) * ROWS + i
+            t = tl.load(x + row * WIDTH + col).to(tl.float32)
+            mean = vtc.saved_value(tl.sum(t, 0) / WIDTH, tl.load(means + row))
+            c = t - mean
+            z = tl.sum(c * c, 0) / WIDTH + 1.e-5
+            r = vtc.saved_value(tl.rsqrt(z), tl.load(rstd + row))
+            tl.store(y + row * WIDTH + col, c * r)
+
+    reverse = autodiff(norm, fast_math=True, zeroed_grad_args=("x",))
+    torch.manual_seed(42)
+    for _ in range(2):
+        x = torch.randn((8, 256), device="cuda", dtype=torch.bfloat16)
+        seed = torch.randn_like(x, dtype=torch.float32)
+        dx = torch.zeros_like(seed)
+        ref = x.double().requires_grad_()
+        mean = ref.mean(1)
+        c = ref - mean[:, None]
+        r = torch.rsqrt(c.square().mean(1) + 1.e-5)
+        expected, = torch.autograd.grad(c * r[:, None], ref, seed.double())
+        k = reverse[(8 // rows,)](Duplicated(x, dx), DuplicatedNoNeed.from_seed(seed),
+                                  Const(mean.detach().float()), Const(r.detach().float()), rows, 256, num_stages=1)
+        torch.testing.assert_close(dx, expected.float(), atol=2.e-6, rtol=2.e-6)
+        assert "math.rsqrt" not in k.asm["ttir"]
+        assert "ttg.global_scratch_alloc" not in k.asm["ttir"]
