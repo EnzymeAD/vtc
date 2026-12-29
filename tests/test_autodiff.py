@@ -132,7 +132,7 @@ def test_reverse_optimization_options(monkeypatch):
     assert spec.pipeline("revdiffespecialized", signature, runtime) == (
         "enzyme-triton-opt{detach-softmax-shift=true},enzyme-wrap{...},canonicalize,"
         "remove-unnecessary-enzyme-ops,canonicalize,"
-        "enzyme-triton-opt{function=revdiffespecialized roll-fp32-dots=true "
+        "enzyme-triton-opt{function=revdiffespecialized roll-fp32-dots=true cache-primal-exp=true "
         "tensor-core-reduce=true},"
         "lower-enzyme-triton,canonicalize")
     inferred = replace(spec, opt=replace(spec.opt, noalias_args=(3, 4)))
@@ -141,7 +141,7 @@ def test_reverse_optimization_options(monkeypatch):
     assert post == (
         ",canonicalize,remove-unnecessary-enzyme-ops,canonicalize,"
         "enzyme-triton-opt{function=revdiffespecialized noalias-args=3,4 roll-fp32-dots=true "
-        "tensor-core-reduce=true},"
+        "cache-primal-exp=true tensor-core-reduce=true},"
         "lower-enzyme-triton,canonicalize")
     assert _pipeline_cache_key(spec) != _pipeline_cache_key(inferred)
 
@@ -163,6 +163,7 @@ def test_reverse_optimization_options(monkeypatch):
                 assert ("narrow-carried-dot-inputs=true" in post) == fast_math
                 assert ("widen-gradient-sums=true" in post) == fast_math
                 assert ("roll-fp32-dots=true" in post) == fast_math
+                assert ("cache-primal-exp=true" in post) == fast_math
                 assert ("narrow-negated-dot-inputs=true" in post) == fast_math
                 assert (f"schedule-loop-loads={depth}" in post) == fast_math
 
@@ -1682,6 +1683,64 @@ def test_tiled_fp32_dot(fresh_triton_cache):
         assert "scf.for" in ttir and "tensor<64x16xf32> * tensor<16x64xf32>" in ttir
         torch.testing.assert_close(grad.cpu(), expected.float(), rtol=0, atol=0)
         assert torch.equal(dy.cpu(), seed)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_centered_exponential_tape(dtype, fresh_triton_cache):
+    @triton.jit
+    def paths(x, w, length, out):
+        col = tl.arange(0, 32)
+        n = tl.minimum(tl.load(length), 16)
+        state = tl.where(col == 0, 0., -float("inf")).to(x.dtype.element_ty)
+        for i in tl.range(1, n):
+            prev = tl.gather(state, (col + 31) % 32, axis=0)
+            a = state + tl.load(x + i * 32 + col)
+            b = tl.where(col > 0, prev + tl.load(w + i * 32 + col), -float("inf"))
+            peak = tl.maximum(a, b)
+            total = tl.exp(a - peak) + tl.exp(b - peak)
+            empty = (a == -float("inf")) & (b == -float("inf"))
+            state = tl.where(empty, -float("inf"), peak + tl.log(total))
+        tl.store(out + col, tl.where(state == -float("inf"), 0., state))
+
+    # Compare with probability-space autograd. Columns beyond the current
+    # wavefront have two absent predecessors, including on paths that can
+    # become reachable later. Exercise ties and both one-sided boundaries.
+    gen = torch.Generator().manual_seed(37)
+    x, w = (torch.randn((16, 32), generator=gen, dtype=dtype) for _ in range(2))
+    x[:4].zero_()
+    w[:4].zero_()
+    seed = torch.randn(32, dtype=dtype, generator=gen)
+    reverse = autodiff(paths, fast_math=True, strong_zero=True)
+    dx = torch.full_like(x, 1.125, device="cuda")
+    dw = torch.full_like(w, -0.75, device="cuda")
+    expected_x, expected_w = dx.cpu().double(), dw.cpu().double()
+    for n in (7, 1, 16):
+        u, v = x.to(torch.float64, copy=True), w.to(torch.float64, copy=True)
+        u.requires_grad_()
+        v.requires_grad_()
+        p = torch.zeros(32, dtype=torch.float64)
+        p[0] = 1.
+        for i in range(1, n):
+            p = p * u[i].exp() + torch.cat((p.new_zeros(1), p[:-1])) * v[i].exp()
+        ref = torch.where(p > 0., p, 1.).log()
+        if n > 1:
+            gx, gw = torch.autograd.grad(ref, (u, v), seed.double())
+            expected_x += gx
+            expected_w += gw
+        a, b, dy = x.cuda(), w.cuda(), seed.cuda()
+        length = torch.tensor([n], device="cuda", dtype=torch.int32)
+        result = torch.empty_like(dy)
+        paths[(1,)](a, b, length, result, num_warps=1)
+        kernel = reverse[(1,)](Duplicated(a, dx), Duplicated(b, dw), Const(length),
+                               DuplicatedNoNeed.from_seed(dy), num_warps=1)
+        torch.testing.assert_close(result.cpu(), ref.to(dtype))
+        torch.testing.assert_close(dx.cpu(), expected_x.to(dtype))
+        torch.testing.assert_close(dw.cpu(), expected_w.to(dtype))
+        assert torch.equal(a.cpu(), x) and torch.equal(b.cpu(), w) and torch.equal(dy.cpu(), seed)
+        assert kernel.asm["ttir"].count("math.exp ") == 2
+        assert kernel.asm["ttir"].count("ttg.global_scratch_alloc") == 2
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

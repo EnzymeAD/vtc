@@ -716,6 +716,18 @@ views into one packed allocation, VTC keeps their saved tiles. See
   backends that regroup partial sums. This schedule skips volatile loads,
   intervening writes and TF32 dots.
 
+  In a reverse loop, ``fast_math=True`` can reuse a strict forward
+  exponential when the only use of a private slot is to compute that
+  exponential again. The slot holds the result instead of the input.
+
+  For two-term log-sum-exp recurrences, ``fast_math=True`` lets the
+  reverse sweep reuse the two centered exponentials computed in the
+  forward sweep. They replace the original arguments in private loop
+  storage. A negative infinity in the first slot marks lanes where
+  both terms were absent. This requires matching reads and writes in
+  both sweeps and no reverse use of the original values outside the
+  matched expression. It adds no scratch space or caller arguments.
+
   With ``fast_math=True``, the reverse CUDA pipeline can widen the
   final FP16 or BF16 sum feeding a shared FP32 gradient update. For
   example, when a parameter is cast to BF16 and broadcast over a tile,
