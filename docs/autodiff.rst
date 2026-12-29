@@ -361,6 +361,11 @@ gradients by default. For disjoint FP16, BF16 (SM80 and newer) and FP32 buffers 
 one writer, the compiler can replace an atomic with an ordinary load,
 addition and store. The addition preserves the input rounding and the
 subnormal behavior of CUDA global atomic adds for each type.
+For a fresh row with a single owner, up to two earlier scalar updates
+can be combined with the dense store. Each addition rounds in program
+order even when the indices coincide. For a uniform FP16 or BF16
+update with no bounds mask, VTC can check the column at runtime
+and keep all atomic additions for an off-row index.
 Both paths preserve the primal inputs. The single-writer proof covers
 one launch. Synchronize other streams before accessing these gradient
 buffers. If concurrent launches rely on atomic accumulation, use an
@@ -634,7 +639,7 @@ views into one packed allocation, VTC keeps their saved tiles. See
 * ``fast_math`` defaults to ``False``. It lets ``fwddiff`` and ``autodiff``
   treat the stabilizing maximum as constant when a softmax or log-softmax
   normalizes over the same axis. Use it for finite logits. For a matched
-  FP32 log-softmax, reverse mode computes ``dy - exp(y) * sum(dy)``
+  FP32 or FP64 log-softmax, reverse mode computes ``dy - exp(y) * sum(dy)``
   from the normalized log probabilities ``y``. A matching ``exp2`` and
   ``log2`` pair uses ``exp2(y)``. In a loop this can save recomputation
   at the cost of storing a full tile per normalization. Both rewrites can
@@ -643,6 +648,15 @@ views into one packed allocation, VTC keeps their saved tiles. See
   guards, the first tile must have a finite logit in every row. The
   running mass must only feed the normalization. A separately returned
   maximum keeps its own derivative.
+
+  Fast math also recognizes a local FP32 log-sum-exp, including a
+  single inlined tile, and independent row normalizations sharing a
+  loop. For an elementwise FP32 or FP64 log-sum-exp, the addition
+  tree must mirror the maxima over the same inputs and use a
+  consistent exponential and logarithm base. A zero shift can guard
+  an all-negative-infinity state. Mask unreachable states and use
+  ``strong_zero=True`` when zero seeds must suppress undefined
+  intermediate derivatives.
 
   In online attention, forward mode can omit the derivative of the
   running maximum when it rescales the weighted sum and the mass by

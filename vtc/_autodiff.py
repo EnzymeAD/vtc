@@ -1260,8 +1260,8 @@ def autodiff(
     It can move FP32 row sums into short loops that allow reassociation.
     This can change rounding independently of ``fast_math``.
     Use ``fast_math=True`` for finite softmax or log-softmax inputs to
-    detach a shared maximum and differentiate matched FP32 log-softmax
-    from its normalized result. FP32 and FP64 tensor sigmoids can use a
+    detach a shared maximum and differentiate matched FP32 and FP64
+    log-softmax from its normalized result. FP32 and FP64 tensor sigmoids can use a
     bounded exponential. FP64 can share a reciprocal with the derivative.
     These rewrites may change primal rounding. In reverse mode
     it can also round an FP32 loop variable to FP16 or BF16 when used as a
