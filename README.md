@@ -71,7 +71,7 @@ default in both modes.
 VTC requires the Triton-enabled `enzyme-ad` wheel pinned in
 [`pyproject.toml`](pyproject.toml). To build it, activate your Python
 environment and run these commands from the VTC checkout. Git, Bazel and
-the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/bb6f19607a0c528ce0cbbf6da9db23ec80312583/README.md#building-from-source)
+the [Enzyme-JAX build prerequisites](https://github.com/EnzymeAD/Enzyme-JAX/blob/8252cba6877c5c4200f5465ee56012ee8a9748ca/README.md#building-from-source)
 must already be installed.
 
 ```sh
@@ -93,8 +93,8 @@ If you have the matching compiler wheel, skip the build and run
 ### Build the compiler from Git
 
 The [installer](scripts/install_enzyme.py) uses the
-[wheel build at `bb6f19607`](https://github.com/EnzymeAD/Enzyme-JAX/commit/bb6f19607a0c528ce0cbbf6da9db23ec80312583)
-from [`vim/triton-ad-wheel` at `a1120a6eb`](https://github.com/EnzymeAD/Enzyme-JAX/commit/a1120a6ebc4a4bc48b263ea180985a97a64788f6),
+[wheel build at `8252cba68`](https://github.com/EnzymeAD/Enzyme-JAX/commit/8252cba6877c5c4200f5465ee56012ee8a9748ca)
+from [`vim/triton-ad-wheel` at `0ad2f3d54`](https://github.com/EnzymeAD/Enzyme-JAX/commit/0ad2f3d54361f4296d2055697bc234a033154819),
 which pins Enzyme [`716ea82b7`](https://github.com/EnzymeAD/Enzyme/commit/716ea82b77f0c50e781ba0663666d555727670ce).
 It builds `//:wheel` for the running Python and installs the wheel into
 that same environment. The checkout is cached under `$XDG_CACHE_HOME/vtc`

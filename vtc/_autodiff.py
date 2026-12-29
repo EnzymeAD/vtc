@@ -32,6 +32,7 @@ def _enzyme_pipeline(mode: str, *, fast_math: bool = False, post_ad: str = _OPT)
         options = "detach-softmax-shift=true"
         if mode == _FORWARD_MODE:
             options += " expand-padded-dots=true detach-attention-shift=true"
+            post_ad += "{simplify-rms-jvp=true}"
         pre_ad += f"{{{options}}}"
     passes = [pre_ad, _WRAP, "canonicalize"]
     # Detaching the shift introduces enzyme.ignore_derivatives in either mode.
@@ -1220,6 +1221,7 @@ def fwddiff(kernel: JITFunction[Any] | None = None,
     options as ``autodiff``. With ``fast_math=True``, short zero-padded FP32
     dots can expand into outer products before AD. Online attention can
     drop cancelling shift derivatives when the raw mass has no requested
-    tangent. Both the primal and tangent can round differently.
+    tangent. Widened FP64 RMS normalization can share a reciprocal width
+    and combine reductions. Both the primal and tangent can round differently.
     """
     return autodiff(kernel, mode=_FORWARD_MODE, **kwargs)

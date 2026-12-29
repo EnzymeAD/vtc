@@ -214,7 +214,10 @@ def test_forward_optimization_options():
     spec = _DiffSpec(diff._mode, ("X",), ("enzyme_dup",), ("X",), "test-version", None, False, opt=diff._opt)
     assert spec.pipeline("fwddiffekernel", ("*fp32",), spec.arg_activities) == (
         "enzyme-triton-opt{detach-softmax-shift=true expand-padded-dots=true detach-attention-shift=true},"
-        "enzyme-wrap{...},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt")
+        "enzyme-wrap{...},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,"
+        "enzyme-triton-opt{simplify-rms-jvp=true}")
+    assert "simplify-rms-jvp" not in vtc._autodiff._enzyme_pipeline("ForwardMode")
+    assert "simplify-rms-jvp" not in vtc._autodiff._enzyme_pipeline("ReverseModeCombined", fast_math=True)
     with pytest.raises(ValueError, match="pass_pipeline replaces"):
         autodiff(kernel, pass_pipeline="enzyme-wrap{...}", fast_math=True)
     with pytest.raises(TypeError, match="fast_math must be a boolean"):
@@ -678,6 +681,66 @@ def test_optimized_softmax_compile(mode, fast_math, fresh_triton_cache):
     # In reverse only the seed-clearing store remains.
     assert ttir.count("tt.store") == (2 if mode == "ForwardMode" else 1)
     assert "enzyme." not in ttir
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("two_tiles, fast_math, active_eps, return_inv", [
+    (False, False, False, True),
+    (False, True, False, False),
+    (True, True, False, False),
+    (True, True, False, True),
+    (True, True, True, True),
+])
+def test_forward_widened_rms(two_tiles, fast_math, active_eps, return_inv, fresh_triton_cache):
+    @triton.jit
+    def rms(x, eps, y, inv, width, TWO_TILES: tl.constexpr):
+        row = tl.program_id(0)
+        k = tl.arange(0, 64)
+        offset = row * width + k
+        u = tl.load(x + offset, k < 63, 0.).to(tl.float64)
+        total = tl.sum(u * u, 0)
+        if TWO_TILES:
+            v = tl.load(x + offset + 63, k < 63, 0.).to(tl.float64)
+            total += tl.sum(v * v, 0)
+        r = tl.rsqrt(total / width.to(tl.float64) + tl.load(eps + row).to(tl.float64))
+        tl.store(y + offset, u * r, k < 63)
+        if TWO_TILES:
+            tl.store(y + offset + 63, v * r, k < 63)
+        if inv is not None:
+            tl.store(inv + row, r)
+
+    torch.manual_seed(42)
+    width = 126 if two_tiles else 63
+    x, dx = torch.randn(2, 4, width, device="cuda")
+    # Exercise masking, zero rows and scales whose squares escape FP32.
+    x *= x.new_tensor([0., 1., 1e-30, 1e30])[:, None]
+    eps = x.new_tensor([1e-6, 1e-6, 0., 0.])
+    deps = x.new_tensor([1., -1., 0., 0.])
+    y, dy = torch.empty(2, 4, width, device="cuda", dtype=torch.float64)
+    inv, dinv = torch.empty(2, 4, device="cuda", dtype=torch.float64)
+    eps_arg = Duplicated(eps, deps) if active_eps else Const(eps)
+    inv_arg = Duplicated(inv, dinv) if return_inv else None
+    binary = fwddiff(rms, fast_math=fast_math)[(4,)](
+        Duplicated(x, dx), eps_arg, Duplicated(y, dy), inv_arg, width, TWO_TILES=two_tiles)
+    r = (x.double().square().mean(1) + eps).rsqrt()
+    dot = (x.double() * dx.double()).mean(1)
+    if active_eps:
+        dot += deps.double() * 0.5
+    dr = -dot * r.pow(3)
+    torch.testing.assert_close(y, x * r[:, None], rtol=2e-13, atol=0.)
+    torch.testing.assert_close(dy, dx * r[:, None] + x * dr[:, None], rtol=2e-12, atol=0.)
+    if return_inv:
+        torch.testing.assert_close(inv, r, rtol=2e-13, atol=0.)
+        torch.testing.assert_close(dinv, dr, rtol=2e-13, atol=0.)
+    ttir = binary.asm["ttir"]
+    if fast_math and not active_eps:
+        assert ttir.count('"tt.reduce"') == 1
+        assert ttir.count("math.rsqrt ") == 1
+        assert ttir.count("arith.divf ") == 1
+    else:
+        assert ttir.count('"tt.reduce"') == (4 if two_tiles else 2)
+        assert ttir.count("arith.divf ") == 3
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

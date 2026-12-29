@@ -518,6 +518,19 @@ views into one packed allocation, VTC keeps their saved tiles. See
   is ``z / (1 + z)**2``, even when the primal rounds to one. Multiplying
   by the reciprocal can change the rounding of the primal.
 
+  After forward AD, a matched RMS normalization that widens FP32
+  inputs to FP64 can reduce the sum of squares and the tangent dot
+  product together. The primal and tangent share the reciprocal of
+  the integer width. For ``r = rsqrt(mean(x*x) + eps)``, the tangent
+  is ``-mean(x*dx) * r**3`` when ``eps`` is constant. If this tangent
+  only scales ``x``, the compiler can reuse ``x*r`` and multiply by
+  ``-mean(x*dx) * r**2``. Requesting the tangent of ``r`` itself keeps
+  all three factors of ``r``. Accumulation stays in FP64.
+  The compiler can add matching row fragments
+  before reduction, changing the summation order. Use finite inputs,
+  positive widths, nonnegative epsilon and positive stabilized mean
+  squares. Both the primal and tangent can round differently.
+
   Before forward AD, ``fast_math=True`` can expand an IEEE FP32 dot into
   outer products when both operands load the same one to four coordinates
   along the contraction axis and zero-mask at least three quarters of it.
