@@ -22,7 +22,7 @@ permissions:
 jobs:
   measure:
     if: github.repository == 'EnzymeAD/vtc' && github.ref == 'refs/heads/main' && (inputs.profile == 'refresh' || inputs.profile == 'auth' || vars.VTC_BENCHMARKS == 'enabled')
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && vars.VTC_BENCH_RUNNER == 'vtc-modal-private' && 'vtc-modal-private' || 'ubuntu-latest' }}
     timeout-minutes: 155
     environment: benchmark-source
     permissions:
@@ -86,6 +86,14 @@ jobs:
           inputs=()
           if [[ "$REFRESH" != true ]]; then inputs+=(raw/run.json); fi
           "$RUNNER_TEMP/render/bin/python" bench/benchmarks/dashboard/build.py "${inputs[@]}" --site site --png
+          "$RUNNER_TEMP/render/bin/python" bench/benchmarks/dashboard/pages.py --site site
+      - name: Package only the public H100 charts and measurements
+        if: inputs.profile != 'auth'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          name: github-pages-${{ github.run_attempt }}
+          path: site/docs/
+          retention-days: 7
       - name: Save the self-contained dashboard
         if: inputs.profile != 'auth'
         id: site
@@ -97,30 +105,33 @@ jobs:
 
   check-publisher:
     if: github.repository == 'EnzymeAD/vtc' && github.ref == 'refs/heads/main' && inputs.profile == 'auth'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && vars.VTC_BENCH_RUNNER == 'vtc-modal-private' && 'vtc-modal-private' || 'ubuntu-latest' }}
     timeout-minutes: 5
-    environment: benchmark-dashboard
+    environment: github-pages
+    permissions:
+      pages: write
+      id-token: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Verify dashboard access and publishing key without writing data
+      - name: Verify Pages access without publishing a deployment
         env:
-          VTC_SITE_TOKEN: ${{ secrets.VTC_SITE_TOKEN }}
-          VTC_PUBLISH_KEY: ${{ secrets.VTC_PUBLISH_KEY }}
-        run: python3 -I scripts/publish_benchmarks.py --auth-only
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -n "$ACTIONS_ID_TOKEN_REQUEST_URL"
+          gh api "repos/$GITHUB_REPOSITORY/pages" | jq -e '.public and .html_url == "https://enzymead.github.io/vtc/"'
 
   publish:
     if: inputs.profile != 'auth'
     needs: measure
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: ${{ github.event.repository.private && vars.VTC_BENCH_RUNNER == 'vtc-modal-private' && 'vtc-modal-private' || 'ubuntu-latest' }}
+    timeout-minutes: 15
     environment:
-      name: benchmark-dashboard
-      url: https://vtc-bench.modal-2150.chatgpt.site
+      name: github-pages
+      url: https://enzymead.github.io/vtc/benchmarks/
     permissions:
       contents: write
       actions: read
+      pages: write
+      id-token: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -137,15 +148,16 @@ jobs:
           DOWNLOAD: ${{ needs.measure.outputs.download }}
         working-directory: site
         run: |
-          git add state.json speedups.png index.html
+          git add state.json speedups.png index.html docs/index.html docs/benchmarks/{index.html,state.json,speedups.png}
           if ! git diff --cached --quiet; then
             git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
               commit -m "Build benchmark dashboard at $GITHUB_SHA"
             git push origin HEAD:refs/heads/benchmark-results
           fi
-          echo "[Dashboard](https://vtc-bench.modal-2150.chatgpt.site) · [Figure](https://github.com/EnzymeAD/vtc/tree/benchmark-results) · [Offline HTML, JSON and PNG]($DOWNLOAD)" >> "$GITHUB_STEP_SUMMARY"
-      - name: Publish and verify the private dashboard
-        env:
-          VTC_SITE_TOKEN: ${{ secrets.VTC_SITE_TOKEN }}
-          VTC_PUBLISH_KEY: ${{ secrets.VTC_PUBLISH_KEY }}
-        run: python3 -I scripts/publish_benchmarks.py
+          echo "[Dashboard](https://enzymead.github.io/vtc/benchmarks/) · [Figure](https://enzymead.github.io/vtc/benchmarks/speedups.png) · [Offline HTML, JSON and PNG]($DOWNLOAD)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Deploy to GitHub Pages
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
+      - name: Verify the public files without credentials
+        run: python3 -I scripts/verify_benchmarks.py

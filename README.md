@@ -25,17 +25,17 @@ It makes no package changes. For repeated use, copy the
 
 ## Performance history
 
-[Time by commit](https://vtc-bench.modal-2150.chatgpt.site/) · [Speedup figure](https://vtc-bench.modal-2150.chatgpt.site/#speedups) · [Repository copy and offline HTML](https://github.com/EnzymeAD/vtc/tree/benchmark-results) · [Actions runs](https://github.com/EnzymeAD/vtc/actions/workflows/benchmarks.yml)
+[Time by commit](https://enzymead.github.io/vtc/benchmarks/) · [Speedup figure](https://enzymead.github.io/vtc/benchmarks/#speedups) · [Download PNG](https://enzymead.github.io/vtc/benchmarks/speedups.png) · [Timings as JSON](https://enzymead.github.io/vtc/benchmarks/state.json) · [Actions runs](https://github.com/EnzymeAD/vtc/actions/workflows/benchmarks.yml)
 
 Each push to `main` measures its tip against the then-current
 [vtc-bench](https://github.com/vimarsh6739/vtc-bench/tree/main/benchmarks/dashboard)
 quick suite on a Modal H100. Charts record both Git commits. Speedup divides
-handwritten time by VTC time. Values above 1× favor VTC. The hosted dashboard
-requires access to its private site. The results branch includes the same CI
-data, self-contained HTML and a PNG for repository readers.
+handwritten time by VTC time. Values above 1× favor VTC. The charts, PNG
+and timing data are public. The [results branch](https://github.com/EnzymeAD/vtc/tree/benchmark-results)
+also contains a self-contained HTML copy with additional run details.
 
 Use **VTC benchmarks → Run workflow → auth** on `main` to check access to
-both repositories, Modal and the dashboard without starting a build or GPU
+both repositories, Modal and GitHub Pages without starting a build or GPU
 or changing results. **Refresh** republishes saved measurements. **Quick**
 measures again with the latest benchmarks. Clear the `VTC_BENCHMARKS`
 repository variable to pause GPU runs.
