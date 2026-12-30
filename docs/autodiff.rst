@@ -149,9 +149,15 @@ For example, to repeat the gradient calculation without writing ``output``,
 VTC checks disjoint CUDA PyTorch storage for the no-need output against
 all other pointers, including gradient buffers and seeds. It verifies that
 the derivative TTIR has no uses of that primal pointer before launch.
-Attempts to omit a buffer still used by a load, an atomic or an unsupported
-address calculation fail. Use ``Duplicated`` when a kernel requires that
-storage or the caller needs the primal result.
+Use ``Duplicated`` when the kernel still needs that storage or the caller
+needs the primal result.
+
+A sum written only by floating-point ``tl.atomic_add(..., sem="relaxed")``
+also qualifies if the kernel discards every old value. Every contributor
+receives the destination seed without clearing it. This can remove a
+forward product entirely from the reverse launch. VTC rejects a readback,
+an ordered atomic, an unsupported address calculation or an observed old
+value through any view of the omitted pointer. See ``examples/atomic_reduction.py``.
 
 For a raw reverse launch with a CUDA PyTorch cotangent, pass
 ``vtc.DuplicatedNoNeed.from_seed(doutput)`` to preserve the seed and omit
@@ -655,8 +661,13 @@ the next state. External buffer types stay the same.
 
 With ``fast_math=True``, the pass also recognizes the two pullbacks of
 ``A @ (B * scale)``. If one dot already uses a rounded copy of the FP32
-seed, the second dot can use the same precision. Both derivatives of
-the scaled operand use its FP32 accumulator. For a masked product such
+seed, the second dot can use the same precision. A custom pipeline
+enables this with ``narrow-paired-dot-inputs=true`` in addition to
+``tensor-core-reduce=true``. Both derivatives of the scaled operand
+use its FP32 accumulator. The same rule applies to
+``A @ where(mask, B * scale1 * scale2, 0)`` if the masked product
+feeds only supported gradient sums. The mask still zeros inactive lanes.
+For a masked product such
 as ``where(mask, dO @ X.T, 0)``, the pass can recover two promoted FP16
 or BF16 inputs while keeping the original rounding before the mask.
 
@@ -806,8 +817,12 @@ views into one packed allocation, VTC keeps their saved tiles. See
   ``(b*y)*x*y*x`` can use the same ``(x*y)*(x*y)`` when ``a`` and
   ``b`` are constants. Reverse AD combines the scaled seeds before
   differentiating the product. This applies to the primal copy used
-  for AD. The original forward kernel keeps its arithmetic. Distribution
-  and multiplication order can change intermediate ranges and rounding.
+  for AD. The original forward kernel keeps its arithmetic. A projection
+  may load FP16 or BF16 values, extend them to FP32 before the first
+  product and round once per output on the final store. The compiler
+  keeps those conversions and skips products with intermediate rounding.
+  Distribution and multiplication order can change intermediate ranges
+  and rounding.
   Use finite inputs with intermediate values in range. This optimization
   is disabled with ``strong_zero=True``.
 

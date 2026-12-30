@@ -83,14 +83,22 @@ checks whether reverse mode can reload immutable inputs from disjoint
 CUDA storage. Views sharing an allocation keep their saved tiles.
 For a write-only output without a required primal, use
 `vtc.DuplicatedNoNeed.from_seed(seed)` to preserve a CUDA tensor seed.
-VTC borrows it when safe and otherwise makes a private copy. For tensor
+VTC borrows it when safe and otherwise makes a private copy. A sum
+updated only with relaxed floating-point `tl.atomic_add` also qualifies
+when all returned old values are unused. Keep `Duplicated` for ordered
+updates, readbacks or a required primal result. For tensor
 descriptors, pass raw pointers to reverse mode and build descriptors in
 the Triton body with `tl.make_tensor_descriptor` before any loop. Check
 `docs/autodiff.rst` at the installed revision before reusing forward outputs,
 omitting buffers or changing numerical options.
 
-With `fast_math=True`, reverse mode can share monomials across FP32
-and FP64 polynomial outputs marked `DuplicatedNoNeed`. Check the
+With `fast_math=True`, two gradient dots can share a rounded FP16 or BF16
+seed, including for masked and scaled products. Check the errors for each
+input against FP32 and use `fast_math=False` to disable that rounding.
+With the same opt-in, reverse mode can share monomials in FP32 and
+FP64 projections into `DuplicatedNoNeed` outputs. For narrow storage,
+extend inputs before forming powers and round at each final store.
+Check the
 gradients with independent seeds on each output and representative
 input scales. Keep fast math disabled when regrouping products or sums
 could put intermediate values out of range.

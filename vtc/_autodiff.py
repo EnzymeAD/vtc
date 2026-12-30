@@ -90,11 +90,11 @@ class Duplicated:
 
 @dataclass(frozen=True)
 class DuplicatedNoNeed(Duplicated):
-    """Active, disjoint write-only output whose primal result is unused in reverse mode."""
+    """Disjoint write-only output or relaxed floating sum unused in reverse mode."""
 
     @staticmethod
     def from_seed(seed: Any) -> "DuplicatedNoNeed":
-        """Omit a write-only output and preserve its incoming PyTorch cotangent.
+        """Omit a primal output and preserve its incoming PyTorch cotangent.
 
         The seed also supplies shape and dtype for binding. A private copy is
         used if VTC cannot safely borrow the caller's buffer.
@@ -196,7 +196,8 @@ class _TritonOpt:
         if grid:
             options.append("cuda-atomic-add=true")
             if self.fast_math:
-                options.extend(("narrow-carried-dot-inputs=true", "widen-gradient-sums=true"))
+                options.extend(("narrow-carried-dot-inputs=true", "narrow-paired-dot-inputs=true",
+                                "widen-gradient-sums=true"))
                 if self.narrow_negated_dot_inputs:
                     options.append("narrow-negated-dot-inputs=true")
                 if self.num_stages > 0:
@@ -1259,6 +1260,8 @@ def autodiff(
     Use separate, aligned storage. Only additive updates are supported.
     Use ``DuplicatedNoNeed(output, seed)`` for a disjoint write-only output
     if you only need its gradient. The compiler omits its primal stores.
+    A disjoint sum written exclusively with relaxed floating-point
+    ``tl.atomic_add`` also qualifies if the kernel discards each old value.
     Use ``DuplicatedNoNeed.from_seed(seed)`` to preserve a CUDA PyTorch
     cotangent and let VTC supply the unused output placeholder.
     List outputs already computed by the forward in ``saved_output_args``.
@@ -1301,7 +1304,9 @@ def autodiff(
     products, reuse powers and factor common operands out of sums.
     For homogeneous polynomial outputs passed as DuplicatedNoNeed,
     reverse mode can first share monomial products across columns of
-    the primal copy used by AD. This can change derivative rounding.
+    the primal copy used by AD. This includes FP32 products between
+    explicit extensions and final FP16 or BF16 stores. This can change
+    derivative rounding.
     Keep the intermediate sums and products within range.
     Reverse mode automatically reloads eligible read-only tiles from disjoint
     CUDA PyTorch tensors.
