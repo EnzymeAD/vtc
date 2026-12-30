@@ -839,6 +839,10 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
         candidates.append(shadow)
         if dx.ndim > 1:
             dimensions.update(dx.shape)
+        if dx.ndim > 2 and dx.is_contiguous():
+            # A batch or chunk stride is often the product of several
+            # dimensions. The inner row width is already in dx.shape.
+            dimensions.update(stride for size, stride in zip(dx.shape[:-2], dx.stride()[:-2]) if size > 1)
 
     if not candidates:
         return opt
@@ -849,8 +853,8 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
     if rows and rows.zeroed_args == args and not (opt.saved_outputs or opt.fp32_gradient_args):
         return replace(opt, gradient_rows=rows)
 
-    # Unflattening a program id and indexing a batch can use runtime shape
-    # arguments. Include their exact values in the key, never the pointer.
+    # Specialize only on matching runtime integers. A change to the
+    # launch stride must invalidate the proof even if dx is unchanged.
     constants = tuple((i, value) for name, i in positions.items()
                       if type(value := flat_args[name][0]) is int and 0 < value < 2**31 and value in dimensions)
 

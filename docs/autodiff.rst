@@ -320,9 +320,12 @@ supplies upper bounds on all three program axes. With ``zeroed_grad_args``
 or ``saved_output_args``, VTC resolves callable grids before specialization.
 For dense rows with a runtime stride it can supply the exact row width and column tile
 count. VTC also specializes on exact runtime i32 arguments matching
-multidimensional gradient shapes. These dimensions can tighten a
-power-of-two grid bound. For example, launches with 10 or 11 programs
-on an axis can share a bound of 11 if the row stride 11 already occurs
+multidimensional gradient shapes or the outer strides of contiguous
+gradients. For instance, a contiguous ``(2, 5, 32)`` tensor can supply
+a batch stride of 160. A launch with stride 128 uses a different
+specialization so the compiler can detect overlapping rows. The known
+values can tighten a power-of-two grid bound. Launches with 10 or 11
+programs on an axis can share a bound of 11 if the row stride 11 occurs
 in the specialization key. A launch with 12 programs needs a larger
 bound so the compiler can see possible overlaps. These facts let the
 compiler reason about batch and sequence offsets. For example, if a scan visits

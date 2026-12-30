@@ -1902,6 +1902,33 @@ def test_probability_difference_projection(partial, fresh_triton_cache):
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
 @pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
 @pytest.mark.parametrize("fresh", [False, True])
+def test_reverse_batch_stride(fresh, fresh_triton_cache):
+    @triton.jit(do_not_specialize=["batch_stride"])
+    def copy_batch(x, out, batch_stride, rows):
+        i = tl.program_id(0)
+        j = tl.program_id(1)
+        cols = tl.arange(0, 32)
+        value = tl.load(x + i * batch_stride + j * 32 + cols)
+        tl.store(out + (i * rows + j) * 32 + cols, value)
+
+    x = torch.randn((2, 5, 32), device="cuda", dtype=torch.float16)
+    seed = torch.randint(-7, 8, x.shape, device="cuda").to(x.dtype)
+    diff = autodiff(copy_batch, zeroed_grad_args=("x",) if fresh else ())
+    # Same shapes, launch grid and scalar divisibility. At a
+    # shorter stride two programs write the last row of the first batch.
+    for stride in (160, 128, 160):
+        dx = torch.full_like(x, 0 if fresh else 3)
+        expected = dx.clone()
+        for i in range(2):
+            expected.flatten()[i * stride:i * stride + 160].add_(seed[i].flatten())
+        kernel = diff[(2, 5)](Duplicated(x, dx), DuplicatedNoNeed.from_seed(seed), stride, 5)
+        assert ("tt.atomic_rmw" in kernel.asm["ttir"]) == (stride == 128)
+        torch.testing.assert_close(dx, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("fresh", [False, True])
 def test_reverse_grid_stride_bounds(fresh, fresh_triton_cache):
     @triton.jit(do_not_specialize=["t", "u", "n"])
     def copy_rows(x, out, t, u, n):
