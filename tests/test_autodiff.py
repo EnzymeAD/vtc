@@ -133,7 +133,7 @@ def test_reverse_optimization_options(monkeypatch):
         "enzyme-triton-opt{detach-softmax-shift=true detach-attention-shift=true},enzyme-wrap{...},canonicalize,"
         "remove-unnecessary-enzyme-ops,canonicalize,"
         "enzyme-triton-opt{function=revdiffespecialized roll-fp32-dots=true cache-primal-exp=true "
-        "fold-zero-sum-projections=true tensor-core-reduce=true},"
+        "fold-zero-sum-projections=true reassociate-gradient-products=true tensor-core-reduce=true},"
         "lower-enzyme-triton,canonicalize")
     inferred = replace(spec, opt=replace(spec.opt, noalias_args=(3, 4)))
     pre, post = inferred.pipeline("revdiffespecialized", signature, runtime).split("enzyme-wrap{...}")
@@ -141,7 +141,8 @@ def test_reverse_optimization_options(monkeypatch):
     assert post == (
         ",canonicalize,remove-unnecessary-enzyme-ops,canonicalize,"
         "enzyme-triton-opt{function=revdiffespecialized noalias-args=3,4 roll-fp32-dots=true "
-        "cache-primal-exp=true fold-zero-sum-projections=true tensor-core-reduce=true},"
+        "cache-primal-exp=true fold-zero-sum-projections=true reassociate-gradient-products=true "
+        "tensor-core-reduce=true},"
         "lower-enzyme-triton,canonicalize")
     assert _pipeline_cache_key(spec) != _pipeline_cache_key(inferred)
 
@@ -166,6 +167,7 @@ def test_reverse_optimization_options(monkeypatch):
                 assert ("roll-fp32-dots=true" in post) == fast_math
                 assert ("cache-primal-exp=true" in post) == fast_math
                 assert ("fold-zero-sum-projections=true" in post) == fast_math
+                assert ("reassociate-gradient-products=true" in post) == fast_math
                 assert ("narrow-negated-dot-inputs=true" in post) == fast_math
                 assert (f"schedule-loop-loads={depth}" in post) == fast_math
 
@@ -1388,6 +1390,61 @@ def test_saved_output_segmented_gather(fresh_triton_cache):
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+def test_masked_final_chunk_does_not_reach_next_batch(fresh_triton_cache):
+    @triton.jit
+    def chunks(x, y, length, stride, heads):
+        start = tl.program_id(1) * 64
+        lanes = tl.arange(0, 64)
+        valid = lanes < min(64, length - start)
+        offset = tl.program_id(0) * stride + (start + lanes) * heads + tl.program_id(2)
+        v = tl.load(x + offset, valid, 0.)
+        tl.store(y + offset, 2 * v, valid)
+
+    reverse = autodiff(chunks, zeroed_grad_args="x")
+    gen = torch.Generator(device="cuda").manual_seed(34)
+    for n in (103, 67):
+        x = torch.randn(2, n, 5, device="cuda", dtype=torch.bfloat16, generator=gen)
+        seed = torch.randn_like(x)
+        incoming = seed.clone()
+        for _ in range(2):
+            dx = torch.zeros_like(x)
+            compiled = reverse[(2, 2, 5)](
+                Duplicated(x, dx), DuplicatedNoNeed.from_seed(seed), n, x.stride(0), x.stride(1),
+            )
+            assert "tt.atomic_rmw" not in compiled.asm["ttir"]
+            assert torch.equal(dx, 2 * incoming) and torch.equal(seed, incoming)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("overlap", [False, True])
+def test_borrow_seed_for_saved_columns(overlap, fresh_triton_cache):
+    @triton.jit
+    def columns(x, y, OVERLAP: tl.constexpr):
+        i = tl.program_id(0) * 32 + tl.arange(0, 32)
+        v = tl.load(x + i)
+        base = y + 3 * i
+        tl.store(base, 0.)
+        tl.store(base + 1, 2 * v)
+        tl.store(base + (1 if OVERLAP else 2), -v)
+
+    x = torch.arange(64, device="cuda", dtype=torch.float32)
+    y = torch.zeros(64, 3, device="cuda")
+    seed = torch.arange(192, device="cuda", dtype=x.dtype).reshape_as(y)
+    columns[(2,)](x, y, overlap)
+    saved, incoming = y.clone(), seed.clone()
+    expected = -incoming[:, 1] if overlap else 2 * incoming[:, 1] - incoming[:, 2]
+    reverse = autodiff(columns, zeroed_grad_args="x", saved_output_args="y")
+    for _ in range(2):
+        dx = torch.zeros_like(x)
+        compiled = reverse[(2,)](Duplicated(x, dx), Duplicated(y, seed), overlap)
+        assert compiled.metadata.vtc_readonly_seeds == ([] if overlap else ["y"])
+        torch.testing.assert_close(dx, expected)
+        assert torch.equal(y, saved) and torch.equal(seed, incoming)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
 def test_reverse_borrowed_seed(fresh_triton_cache):
     @triton.jit
     def square(x, y):
@@ -2448,6 +2505,69 @@ def test_fp32_descriptor_accumulation(fresh_triton_cache):
         update = next(l for l in kernel.asm["ttir"].splitlines() if "tt.descriptor_reduce add" in l)
         assert "!tt.tensordesc<16x16xf32>" in update
         torch.testing.assert_close(dx, seed.view(8, 16, 16).sum(0) * 1.003, atol=1.e-6, rtol=1.e-6)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_fast_power_sum(dtype, fresh_triton_cache):
+    @triton.jit
+    def powers(x, y):
+        i = tl.program_id(0) * 32 + tl.arange(0, 32)
+        v = tl.load(x + i)
+        square = v * v
+        cube = square * v
+        fourth = cube * v
+        tl.store(y + 4 * i, square)
+        tl.store(y + 4 * i + 1, cube)
+        tl.store(y + 4 * i + 2, fourth)
+        tl.store(y + 4 * i + 3, v)
+
+    x = torch.linspace(-1.5, 1.5, 64, device="cuda", dtype=dtype)
+    seed = torch.arange(256, device="cuda", dtype=dtype).reshape(64, 4) / 64
+    incoming = seed.clone()
+    a, b, c, d = incoming.T
+    expected = 2 * a * x + 3 * b * x**2 + 4 * c * x**3 + d
+    adds = []
+    for fast in (False, True):
+        dx = torch.zeros_like(x)
+        reverse = autodiff(powers, zeroed_grad_args="x", fast_math=fast)
+        kernel = reverse[(2,)](Duplicated(x, dx), DuplicatedNoNeed.from_seed(seed))
+        torch.testing.assert_close(dx, expected)
+        assert torch.equal(seed, incoming)
+        adds.append(kernel.asm["ttir"].count("arith.addf"))
+    assert adds[1] < adds[0]
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_fast_common_factor(dtype, fresh_triton_cache):
+    @triton.jit
+    def products(x, y, p):
+        i = tl.program_id(0) * 32 + tl.arange(0, 32)
+        v = tl.load(x + i)
+        a = tl.load(p + i)
+        b = tl.load(p + i + 64)
+        c = tl.load(p + i + 128)
+        tl.store(y + 3 * i, (v * a) * c)
+        tl.store(y + 3 * i + 1, v)
+        tl.store(y + 3 * i + 2, (v * b) * c)
+
+    gen = torch.Generator(device="cuda").manual_seed(1729)
+    x = torch.randn(64, device="cuda", dtype=dtype, generator=gen)
+    p = torch.randn(3, 64, device="cuda", dtype=dtype, generator=gen)
+    seed = torch.randn(64, 3, device="cuda", dtype=dtype, generator=gen)
+    incoming = seed.clone()
+    s, t, u = incoming.T
+    expected = (s * p[0] + u * p[1]) * p[2] + t
+    products_count = []
+    for fast in (False, True):
+        dx = torch.zeros_like(x)
+        reverse = autodiff(products, zeroed_grad_args="x", fast_math=fast)
+        kernel = reverse[(2,)](Duplicated(x, dx), DuplicatedNoNeed.from_seed(seed), Const(p))
+        torch.testing.assert_close(dx, expected)
+        assert torch.equal(seed, incoming)
+        products_count.append(kernel.asm["ttir"].count("arith.mulf"))
+    assert products_count[1] < products_count[0]
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

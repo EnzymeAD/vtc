@@ -203,7 +203,8 @@ class _TritonOpt:
                 options.append(f"width-args={','.join(widths)}")
             options.extend((f"row-width={rows.width}", f"column-tiles={rows.tiles}"))
         if self.fast_math:
-            options.extend(("roll-fp32-dots=true", "cache-primal-exp=true", "fold-zero-sum-projections=true"))
+            options.extend(("roll-fp32-dots=true", "cache-primal-exp=true", "fold-zero-sum-projections=true",
+                            "reassociate-gradient-products=true"))
         options.append("tensor-core-reduce=true")
         return f"{_OPT}{{{' '.join(options)}}}"
 
@@ -1287,6 +1288,9 @@ def autodiff(
     rounding. With fast math, a saved FP32 reciprocal standard deviation
     can replace its variance in the derivative. A final FP16 or BF16 sum
     into a shared FP32 gradient buffer may accumulate in FP32.
+    With fast math, FP32 and FP64 gradients can also combine repeated
+    products, reuse powers and factor common operands out of sums.
+    Keep the intermediate sums and products within range.
     Reverse mode automatically reloads eligible read-only tiles from disjoint
     CUDA PyTorch tensors.
     Inputs sharing storage retain their saved tiles.

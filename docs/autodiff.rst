@@ -257,6 +257,12 @@ derivative preserves the output and the incoming cotangent. Omit the name
 for an ordinary reverse launch. A saved value must come from a real
 output buffer, so ``DuplicatedNoNeed`` cannot supply it.
 
+For a saved output with several column stores, the compiler can remove
+clears of the incoming cotangent if the launch proves that no later read
+observes a clear. A constant column may need no cotangent at all. When
+the addresses overlap, the pullback can still use a private seed copy
+to preserve the caller's tensor.
+
 If an output is available only on some calls, use separate reverse launchers
 with and without its name in ``saved_output_args``. For an output that has
 only a seed, use ``DuplicatedNoNeed.from_seed(dy)``.
@@ -342,6 +348,12 @@ bound so the compiler can see possible overlaps. These facts let the
 compiler reason about batch and sequence offsets. For example, if a scan visits
 ``min((T + 63) // 64, cap)`` tiles, a known sequence length ``T`` can
 also establish the loop bound.
+
+The same analysis can handle a clipped final tile. For instance,
+``lane < min(64, length - start)`` bounds the lane by both the tile
+width and the remaining row length. When those bounds exclude overlap
+across rows, the compiler can use a masked store for the gradient. It
+keeps the original mask and checks for overflow before using a bound.
 
 Two successive top-level loops can update the same gradient tile without
 atomics when one program owns every overlapping address. Within each loop,
@@ -780,7 +792,13 @@ views into one packed allocation, VTC keeps their saved tiles. See
   such as ``(x * c) * x``, reverse mode can reuse a common product or
   combine both derivative terms using ``2 * c``. Independent terms
   such as ``(s * x) * c`` and ``(s * y) * c`` can share ``s * c``.
-  These rewrites can change derivative rounding.
+  For successive powers, the derivative can reuse the existing powers
+  of the input. For example, the pullback of ``(x * x) * x`` can add
+  ``3 * (seed * (x * x))`` to a gradient. In a gradient sum, terms
+  ``a * x`` and ``b * x`` can become ``(a + b) * x``, including when
+  other terms separate them. These rewrites can change derivative
+  rounding. Use inputs for which the intermediate sums and products
+  stay in range.
 
   In reverse mode with CUDA gradient information, ``fast_math=True`` also
   lets ``TensorCoreReduce`` round a loop-carried FP32 multiplicand at an
