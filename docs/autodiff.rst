@@ -614,6 +614,20 @@ including updates in successive loops. It also combines shared FP32
 updates along a broadcast pointer axis. These rewrites work with
 ``fast_math=False`` and with prefilled gradients.
 
+A differentiated in-place overwrite first reads its incoming gradient.
+When each address has one writer, VTC can replace a clear followed by a
+relaxed addition at the same address with a single store. The read, clear
+and addition must share a mask, with no other accesses to the gradient.
+Pass the incoming gradient as usual. It need not start at zero.
+
+With ``fast_math=True``, the CUDA pipeline can also combine a rank-one
+tile of FP32 gradient additions or FP64 additions to a fresh gradient
+when every lane addresses the same element. For example, a flattened
+gather from ``x[i // 256]`` can have 128 lanes per program. The compiler
+checks the index over the full grid, including masked lanes. A program
+with no active lanes skips the update. A local reduction can change
+rounding. FP32 additions retain CUDA global atomic flush-to-zero behavior.
+
 Transform schedules can use the same patterns in a single
 ``transform.apply_patterns`` block. For example, given a handle to the
 derivative and a launch-wide disjointness guarantee for argument 0,

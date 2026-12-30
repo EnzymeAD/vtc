@@ -64,7 +64,7 @@ def saved_value(value, saved, _semantic=None):
 
 
 def _enzyme_pipeline(mode: str, *, fast_math: bool = False, post_ad: str = _OPT,
-                     polynomial_outputs: Sequence[int] = ()) -> str:
+                     polynomial_outputs: Sequence[int] = (), pack_columns: bool = False) -> str:
     pre_ad = _OPT
     if fast_math:
         options = "detach-softmax-shift=true"
@@ -72,6 +72,8 @@ def _enzyme_pipeline(mode: str, *, fast_math: bool = False, post_ad: str = _OPT,
             options += " expand-padded-dots=true"
             post_ad += "{simplify-rms-jvp=true}"
         options += " detach-attention-shift=true"
+        if mode == _REVERSE_MODE and pack_columns:
+            options += " pack-wide-column-sums=true"
         if mode == _REVERSE_MODE and polynomial_outputs:
             options += f" polynomial-output-args={','.join(map(str, polynomial_outputs))}"
         pre_ad += f"{{{options}}}"
@@ -197,7 +199,7 @@ class _TritonOpt:
             options.append("cuda-atomic-add=true")
             if self.fast_math:
                 options.extend(("narrow-carried-dot-inputs=true", "narrow-paired-dot-inputs=true",
-                                "widen-gradient-sums=true"))
+                                "widen-gradient-sums=true", "reduce-uniform-atomics=true"))
                 if self.narrow_negated_dot_inputs:
                     options.append("narrow-negated-dot-inputs=true")
                 if self.num_stages > 0:
@@ -253,7 +255,8 @@ class _DiffSpec:
         outputs = () if self.strong_zero else tuple(
             i for i, activity in enumerate(activities) if activity == "enzyme_dupnoneed")
         return _enzyme_pipeline(self.mode, fast_math=self.opt.fast_math, post_ad=post_ad,
-                                polynomial_outputs=outputs)
+                                polynomial_outputs=outputs,
+                                pack_columns=bool(self.opt.gradient_grid and self.opt.saved_outputs))
 
 
 def _load_enzyme():
@@ -844,7 +847,7 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
                     or dx.numel() * dx.element_size() != dx.untyped_storage().nbytes()):
                 continue
             fresh.append(shadow)
-        elif dx.dtype not in (torch.float32, torch.float16) and not (
+        elif dx.dtype not in (torch.float64, torch.float32, torch.float16) and not (
                 dx.dtype == torch.bfloat16 and capability >= 80):
             continue
         candidates.append(shadow)
@@ -866,8 +869,11 @@ def _gradient_options(opt: _TritonOpt, grid, positions: dict[str, int], flat_arg
 
     # Specialize only on matching runtime integers. A change to the
     # launch stride must invalidate the proof even if dx is unchanged.
+    # A zero stride can turn every lane into an update to the same
+    # address. Remember the zero in the cache key even for scalar inputs.
     constants = tuple((i, value) for name, i in positions.items()
-                      if type(value := flat_args[name][0]) is int and 0 < value < 2**31 and value in dimensions)
+                      if type(value := flat_args[name][0]) is int and
+                      ((opt.fast_math and value == 0) or (0 < value < 2**31 and value in dimensions)))
 
     # A power-of-two bound can invent overlap when one grid axis is
     # also a row stride. Split those buckets at dimensions already in
