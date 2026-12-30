@@ -1721,6 +1721,48 @@ def test_reverse_atomic_dot_reduction(fresh_triton_cache):
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
 @pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_paired_dot_seed(dtype, fresh_triton_cache):
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("Requires SM80 or later")
+
+    @triton.jit
+    def scaled_dot(a, b, scale, out):
+        i = tl.arange(0, 32)
+        tile = i[:, None] * 32 + i[None, :]
+        x = tl.load(a + tile)
+        y = tl.load(b + tile)
+        s = tl.load(scale + i)
+        scaled = (y * s[:, None]).to(x.dtype)
+        tl.store(out + tile, tl.dot(x, scaled, input_precision="ieee"))
+
+    torch.manual_seed(46)
+    a = torch.randn((32, 32), device="cuda", dtype=dtype)
+    b = torch.randn(a.shape, device="cuda")
+    scale = torch.randn(32, device="cuda")
+    seed = torch.randn_like(b)
+    before = seed.clone()
+    da = torch.zeros_like(b)
+    db = torch.zeros_like(b)
+    ds = torch.zeros_like(scale)
+    compiled = autodiff(scaled_dot, fast_math=True)[(1,)](
+        Duplicated(a, da), Duplicated(b, db), Duplicated(scale, ds), DuplicatedNoNeed.from_seed(seed)
+    )
+    ttir = compiled.asm["ttir"]
+    low = "bf16" if dtype == torch.bfloat16 else "f16"
+    assert ttir.count(f"tensor<32x32x{low}> * tensor<32x32x{low}> -> tensor<32x32xf32>") == 2
+    assert "tensor<32x32xf32> * tensor<32x32xf32>" not in ttir
+    rounded = seed.to(dtype).double()
+    product = a.double().T @ rounded
+    scaled = (b * scale[:, None]).to(dtype).double()
+    torch.testing.assert_close(da, (rounded @ scaled.T).float(), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(db, (product * scale[:, None]).float(), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(ds, (product * b).sum(1).float(), atol=5e-5, rtol=1e-5)
+    assert torch.equal(seed, before)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
 def test_tiled_fp32_dot(fresh_triton_cache):
     @triton.jit(do_not_specialize=["width"])
     def projection(x, w, bias, out, width):
@@ -2406,6 +2448,55 @@ def test_fp32_descriptor_accumulation(fresh_triton_cache):
         update = next(l for l in kernel.asm["ttir"].splitlines() if "tt.descriptor_reduce add" in l)
         assert "!tt.tensordesc<16x16xf32>" in update
         torch.testing.assert_close(dx, seed.view(8, 16, 16).sum(0) * 1.003, atol=1.e-6, rtol=1.e-6)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.parametrize("fast", [False, True])
+def test_saved_reciprocal_sqrt_guard(fast, fresh_triton_cache):
+    @triton.jit
+    def inverse(x, y, stat):
+        row = tl.program_id(0)
+        r = 1.0 / tl.sqrt(tl.load(x + row))
+        tl.store(stat + row, r)
+        tl.store(y + row, r)
+
+    reverse = autodiff(inverse, fast_math=fast, saved_output_args=("stat",), zeroed_grad_args=("x",))
+    for n in (17, 257):
+        x = torch.cat((torch.tensor([0., -0.]), torch.logspace(-16, 16, n))).cuda()
+        y, stat = torch.empty_like(x), torch.empty_like(x)
+        dy = torch.linspace(0.004, 0.5, len(x), device="cuda")
+        dx = torch.zeros_like(x)
+        grid = (len(x),)
+        inverse[grid](x, y, stat)
+        seed = dy.clone()
+        k = reverse[grid](Duplicated(x, dx), DuplicatedNoNeed.from_seed(dy), Const(stat))
+        expected = -0.5 * seed.double() * stat.double() ** 3
+        expected[:2] = 0
+        assert torch.equal(dy, seed) and torch.equal(y, stat)
+        assert ("math.sqrt" in k.asm["ttir"]) != fast
+        torch.testing.assert_close(dx.double(), expected, rtol=2.e-6, atol=1.e-28)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.parametrize("fast", [False, True])
+def test_fp64_interleaved_gradient_stores(fast, fresh_triton_cache):
+    @triton.jit
+    def coordinates(x, y, N: tl.constexpr):
+        i = tl.arange(0, 32) + 32 * tl.program_id(0)
+        for c in tl.static_range(3):
+            j = 3 * i + c
+            tl.store(y + j, tl.load(x + j, mask=i < N, other=0.), mask=i < N)
+
+    x = torch.randn((93, 3), dtype=torch.float64, device="cuda")
+    dy = torch.randn_like(x)
+    dy[0] = torch.tensor([-0., 5.e-324, -5.e-324], dtype=x.dtype, device=x.device)
+    for fresh in (True, False):
+        dx = torch.full_like(x, 0. if fresh else 0.5)
+        expected = dy + dx
+        reverse = autodiff(coordinates, fast_math=fast, zeroed_grad_args=("x",) if fresh else ())
+        k = reverse[(3,)](Duplicated(x, dx), DuplicatedNoNeed.from_seed(dy), x.shape[0])
+        assert k.asm["ttir"].count("tt.atomic_rmw") == (0 if fresh else 3)
+        assert torch.equal(dx.view(torch.int64), expected.view(torch.int64))
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

@@ -180,6 +180,12 @@ return early before its only store, as when skipping padding. That store
 can still qualify if no path leads back to it. A repeated store may need
 the zero from a later iteration.
 
+For a constant output column, reverse mode may see a clear without a
+corresponding load. It can drop the clear after proving it misses every
+seed read across all programs. To drop the accompanying synchronization
+it also checks that no remaining memory accesses depend on the barrier.
+Explicit user barriers stay in place.
+
 VTC borrows a contiguous incoming cotangent only when the final
 derivative TTIR uses its pointer exclusively for address calculations
 and loads. Each launch checks alignment and storage overlap. An argument
@@ -257,8 +263,10 @@ only a seed, use ``DuplicatedNoNeed.from_seed(dy)``.
 
 This is a tape-free form of split reverse. The launcher uses the default
 combined reverse pipeline and removes stores to the declared outputs
-after differentiation. A single unmasked writer can supply the exact
-stored value to the derivative. Other required values are recomputed.
+after differentiation. Each unmasked store with a unique writer can
+supply the exact stored value to the derivative. This includes distinct
+rows stored by an unrolled program when the launch proves all stores
+disjoint. Other required values are recomputed.
 For instance a rounded BF16 output cannot replace an FP32 intermediate.
 With ``fast_math=True``, a matching guarded FP32 log-sum-exp can replace
 the row maximum as the normalization shift. VTC still sums the shifted
@@ -275,8 +283,11 @@ For normalization, an unrounded saved row mean can replace the scaled
 sum even when centering occurs before the mean store. With
 ``fast_math=True``, a saved FP32 reciprocal standard deviation
 ``r = rsqrt(z)`` also lets the pullback use ``r * r`` for ``1 / z``.
-This assumes finite, positive ``z`` and can change rounding. The
-derivative still reduces the incoming gradient across the row.
+This assumes finite, positive ``z`` and can change rounding. A matching
+``1 / sqrt(z)`` can also reuse the saved inverse in the pullback. For
+the guarded derivative, either sign of infinity in the saved inverse
+selects the zero derivative at ``z == 0``. The derivative still reduces
+the incoming gradient across the row.
 
 The caller is responsible for matching the inputs, specialization, grid
 and output contents of the forward. VTC cannot check for stale values.
@@ -364,8 +375,11 @@ This requires a read-only seed and a weight that no program can modify.
 A disjoint write-only output, including one in ``saved_output_args``, does
 not interfere with the weight. A possible alias still blocks the gather.
 
-For fresh, zeroed FP16, BF16 and FP32 gradients, one writer can store the
-contribution directly. Direct ``vtc.autodiff`` launches preserve existing
+For fresh, zeroed FP16, BF16, FP32 and FP64 gradients, one writer can
+store the contribution directly. FP64 requires a single update per
+element across the entire launch. The store preserves subnormals and
+maps negative zero to positive zero, matching addition to positive zero.
+Direct ``vtc.autodiff`` launches preserve existing
 gradients by default. For disjoint FP16, BF16 (SM80 and newer) and FP32 buffers with
 one writer, the compiler can replace an atomic with an ordinary load,
 addition and store. The addition preserves the input rounding and the
@@ -461,7 +475,9 @@ read each tile again in reverse order, avoiding a copy in global scratch.
 This optimization is called replay. If the loop transposed the tile or
 rounded it from FP32 to BF16, the reverse sweep repeats those operations
 in the same order. A widened tile can also be centered on a mean loaded
-from a second, independently verified immutable input. A read guarded
+from a second, independently verified immutable input. Replay supports
+both ``tile - scalar`` and ``scalar - tile``, preserving operand order.
+A read guarded
 by a loop-invariant condition can be replayed inside the same branch
 when forward and reverse have matching guards. Replay never turns such
 a conditional read into an unconditional one.
@@ -625,6 +641,13 @@ in FP32. The scaled product can also be added to a seed. A second
 pair can share the resulting adjoint between a gradient update and
 the next state. External buffer types stay the same.
 
+With ``fast_math=True``, the pass also recognizes the two pullbacks of
+``A @ (B * scale)``. If one dot already uses a rounded copy of the FP32
+seed, the second dot can use the same precision. Both derivatives of
+the scaled operand use its FP32 accumulator. For a masked product such
+as ``where(mask, dO @ X.T, 0)``, the pass can recover two promoted FP16
+or BF16 inputs while keeping the original rounding before the mask.
+
 This changes rounding. A genuinely FP32 operand rounded to FP16 can
 underflow or overflow. A matching forward loop inside the combined kernel
 can also change its result. Check the primal and cotangent ranges.
@@ -749,6 +772,15 @@ views into one packed allocation, VTC keeps their saved tiles. See
   each BF16 contribution can be widened before summing the tile.
   This keeps the rounding of the individual contributions and improves
   accumulation precision. The pointer types stay the same.
+
+  For an isolated pointwise gradient sum, fast math can also keep
+  multiple FP32 contributions in FP32 through the product rule and
+  round once at the final FP16 or BF16 update. The original low
+  precision powers keep their rounding. For FP32 or FP64 products
+  such as ``(x * c) * x``, reverse mode can reuse a common product or
+  combine both derivative terms using ``2 * c``. Independent terms
+  such as ``(s * x) * c`` and ``(s * y) * c`` can share ``s * c``.
+  These rewrites can change derivative rounding.
 
   In reverse mode with CUDA gradient information, ``fast_math=True`` also
   lets ``TensorCoreReduce`` round a loop-carried FP32 multiplicand at an
