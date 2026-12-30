@@ -27,15 +27,17 @@ It makes no package changes. For repeated use, copy the
 
 [Time by commit](https://enzymead.github.io/vtc/benchmarks/) · [Speedup figure](https://enzymead.github.io/vtc/benchmarks/#speedups) · [Download PNG](https://enzymead.github.io/vtc/benchmarks/speedups.png) · [Timings as JSON](https://enzymead.github.io/vtc/benchmarks/state.json) · [Actions runs](https://github.com/EnzymeAD/vtc/actions/workflows/benchmarks.yml)
 
-Each push to `main` measures its tip against the then-current
+Each push to `main` queues its tip against the then-current
 [vtc-bench](https://github.com/vimarsh6739/vtc-bench/tree/main/benchmarks/dashboard)
-quick suite on a Modal H100. Charts record both Git commits. Speedup divides
+quick suite on a Modal H100. See [runner setup](https://github.com/vimarsh6739/vtc-bench/tree/main/benchmarks/dashboard#actions-runners)
+for private runs. The [FLA group](https://enzymead.github.io/vtc/benchmarks/#benchmark-fla)
+includes Based attention, cross-entropy and GRPO. Charts record both Git commits. Speedup divides
 handwritten time by VTC time. Values above 1× favor VTC. The charts, PNG
 and timing data are public. The [results branch](https://github.com/EnzymeAD/vtc/tree/benchmark-results)
 also contains a self-contained HTML copy with additional run details.
 
 Use **VTC benchmarks → Run workflow → auth** on `main` to check access to
-both repositories, Modal and GitHub Pages without starting a build or GPU
+VTC, vtc-bench, the two FLA pins, Modal and GitHub Pages without starting a build or GPU
 or changing results. **Refresh** republishes saved measurements. **Quick**
 measures again with the latest benchmarks. Clear the `VTC_BENCHMARKS`
 repository variable to pause GPU runs.

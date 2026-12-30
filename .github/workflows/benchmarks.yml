@@ -45,6 +45,33 @@ jobs:
           path: bench
           ssh-key: ${{ secrets.VTC_BENCH_READ_KEY }}
           persist-credentials: false
+      - name: Read the FLA pins from the benchmark commit
+        if: inputs.profile != 'refresh'
+        id: fla
+        working-directory: bench
+        run: |
+          for arm in ref vtc; do
+            pin=$(git rev-parse --verify "HEAD:fla-$arm")
+            echo "$arm=$pin" >> "$GITHUB_OUTPUT"
+          done
+      - name: Check out handwritten FLA
+        if: inputs.profile != 'refresh'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: vimarsh6739/flash-linear-attention
+          ref: ${{ steps.fla.outputs.ref }}
+          path: bench/fla-ref
+          ssh-key: ${{ secrets.VTC_FLA_READ_KEY }}
+          persist-credentials: false
+      - name: Check out FLA with VTC
+        if: inputs.profile != 'refresh'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: vimarsh6739/flash-linear-attention
+          ref: ${{ steps.fla.outputs.vtc }}
+          path: bench/fla-vtc
+          ssh-key: ${{ secrets.VTC_FLA_READ_KEY }}
+          persist-credentials: false
       - name: Verify GitHub identity and Modal access without starting a worker
         if: inputs.profile == 'auth'
         env:
@@ -57,7 +84,7 @@ jobs:
           "$RUNNER_TEMP/render/bin/python" -m pip install playwright==1.66.1
           "$RUNNER_TEMP/render/bin/python" -m unittest discover -s bench/benchmarks/dashboard
           "$RUNNER_TEMP/render/bin/python" bench/benchmarks/dashboard/check_browser.py
-      - name: Check out the six public benchmark dependencies at their pinned commits
+      - name: Check out public benchmark dependencies at their pinned commits
         if: inputs.profile != 'refresh' && inputs.profile != 'auth'
         working-directory: bench
         run: |
