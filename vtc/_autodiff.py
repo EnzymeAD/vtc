@@ -63,14 +63,18 @@ def saved_value(value, saved, _semantic=None):
     return core.extern_elementwise("", "", [value, saved], symbols, is_pure=True, _semantic=_semantic)
 
 
-def _enzyme_pipeline(mode: str, *, fast_math: bool = False, post_ad: str = _OPT) -> str:
+def _enzyme_pipeline(mode: str, *, fast_math: bool = False, post_ad: str = _OPT,
+                     polynomial_outputs: Sequence[int] = ()) -> str:
     pre_ad = _OPT
     if fast_math:
         options = "detach-softmax-shift=true"
         if mode == _FORWARD_MODE:
             options += " expand-padded-dots=true"
             post_ad += "{simplify-rms-jvp=true}"
-        pre_ad += f"{{{options} detach-attention-shift=true}}"
+        options += " detach-attention-shift=true"
+        if mode == _REVERSE_MODE and polynomial_outputs:
+            options += f" polynomial-output-args={','.join(map(str, polynomial_outputs))}"
+        pre_ad += f"{{{options}}}"
     # stop_gradient introduces enzyme.ignore_derivatives even in strict JVPs.
     passes = [pre_ad, _WRAP, "canonicalize", "remove-unnecessary-enzyme-ops", "canonicalize", post_ad]
     if mode == _REVERSE_MODE:
@@ -243,7 +247,12 @@ class _DiffSpec:
         post_ad = _OPT
         if self.mode == _REVERSE_MODE:
             post_ad = self.opt.post_ad(diff_name, self.runtime_arg_names, signature, activities)
-        return _enzyme_pipeline(self.mode, fast_math=self.opt.fast_math, post_ad=post_ad)
+        # The pre-AD indices use the specialized primal signature. Only
+        # regroup projections whose forward result the caller discards.
+        outputs = () if self.strong_zero else tuple(
+            i for i, activity in enumerate(activities) if activity == "enzyme_dupnoneed")
+        return _enzyme_pipeline(self.mode, fast_math=self.opt.fast_math, post_ad=post_ad,
+                                polynomial_outputs=outputs)
 
 
 def _load_enzyme():
@@ -1290,6 +1299,9 @@ def autodiff(
     into a shared FP32 gradient buffer may accumulate in FP32.
     With fast math, FP32 and FP64 gradients can also combine repeated
     products, reuse powers and factor common operands out of sums.
+    For homogeneous polynomial outputs passed as DuplicatedNoNeed,
+    reverse mode can first share monomial products across columns of
+    the primal copy used by AD. This can change derivative rounding.
     Keep the intermediate sums and products within range.
     Reverse mode automatically reloads eligible read-only tiles from disjoint
     CUDA PyTorch tensors.

@@ -800,6 +800,17 @@ views into one packed allocation, VTC keeps their saved tiles. See
   rounding. Use inputs for which the intermediate sums and products
   stay in range.
 
+  For several FP32 or FP64 homogeneous projections into
+  ``DuplicatedNoNeed`` outputs, fast math also lets the compiler share
+  monomials before reverse AD. For example, ``(a*x)*y*x*y`` and
+  ``(b*y)*x*y*x`` can use the same ``(x*y)*(x*y)`` when ``a`` and
+  ``b`` are constants. Reverse AD combines the scaled seeds before
+  differentiating the product. This applies to the primal copy used
+  for AD. The original forward kernel keeps its arithmetic. Distribution
+  and multiplication order can change intermediate ranges and rounding.
+  Use finite inputs with intermediate values in range. This optimization
+  is disabled with ``strong_zero=True``.
+
   In reverse mode with CUDA gradient information, ``fast_math=True`` also
   lets ``TensorCoreReduce`` round a loop-carried FP32 multiplicand at an
   individual gradient dot. For example, if ``W`` is FP16, a rounded product
@@ -827,6 +838,10 @@ views into one packed allocation, VTC keeps their saved tiles. See
   backward kernel's ``triton.Config`` alongside ``num_warps``. The compiler
   preserves recurrence order and seed clears, but unrolling can change
   reduction rounding and increase register pressure.
+
+  A matrix product after a reverse loop can also delay its immutable
+  inputs until the loop finishes. This can avoid keeping entire tiles
+  in registers throughout the loop.
 
 Each configuration has a separate compilation cache entry.
 

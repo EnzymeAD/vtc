@@ -130,14 +130,22 @@ def test_reverse_optimization_options(monkeypatch):
     runtime = (activities[0], *activities[2:])
     # Specialization drops BLOCK. Only X, V and O have shadows.
     assert spec.pipeline("revdiffespecialized", signature, runtime) == (
-        "enzyme-triton-opt{detach-softmax-shift=true detach-attention-shift=true},enzyme-wrap{...},canonicalize,"
+        "enzyme-triton-opt{detach-softmax-shift=true detach-attention-shift=true polynomial-output-args=0},"
+        "enzyme-wrap{...},canonicalize,"
         "remove-unnecessary-enzyme-ops,canonicalize,"
         "enzyme-triton-opt{function=revdiffespecialized roll-fp32-dots=true cache-primal-exp=true "
         "fold-zero-sum-projections=true reassociate-gradient-products=true tensor-core-reduce=true},"
         "lower-enzyme-triton,canonicalize")
     inferred = replace(spec, opt=replace(spec.opt, noalias_args=(3, 4)))
     pre, post = inferred.pipeline("revdiffespecialized", signature, runtime).split("enzyme-wrap{...}")
-    assert pre == "enzyme-triton-opt{detach-softmax-shift=true detach-attention-shift=true},"
+    assert pre == "enzyme-triton-opt{detach-softmax-shift=true detach-attention-shift=true polynomial-output-args=0},"
+    assert "polynomial-output-args" not in replace(spec, strong_zero=True).pipeline(
+        "revdiffespecialized", signature, runtime)
+    # The two outputs here follow a constexpr and a passive pointer.
+    other = ("enzyme_dup", "enzyme_const", "enzyme_const", "enzyme_dupnoneed", "enzyme_dupnoneed")
+    pipeline = replace(spec, arg_activities=(other[0], "enzyme_const", *other[1:])).pipeline(
+        "revdiffespecialized", signature, other)
+    assert "polynomial-output-args=3,4" in pipeline.split("enzyme-wrap")[0]
     assert post == (
         ",canonicalize,remove-unnecessary-enzyme-ops,canonicalize,"
         "enzyme-triton-opt{function=revdiffespecialized noalias-args=3,4 roll-fp32-dots=true "
@@ -159,6 +167,8 @@ def test_reverse_optimization_options(monkeypatch):
                 active = stages["ttir"]("primal", {})
                 pre, post = active.pipeline("revdiffespecialized", signature, runtime).split("enzyme-wrap{...}")
                 assert ("detach-attention-shift=true" in pre) == fast_math
+                assert ("polynomial-output-args=0" in pre) == fast_math
+                assert "polynomial-output-args" not in post
                 assert "schedule-loop-loads" not in pre
                 assert "narrow-carried-dot-inputs" not in pre
                 assert "narrow-negated-dot-inputs" not in pre
@@ -2268,6 +2278,37 @@ def test_reverse_masked_sqrt_strong_zero(pipeline, fresh_triton_cache):
     torch.testing.assert_close(out, torch.tensor([0., 0., 1., 2.], device=device).repeat(16))
     torch.testing.assert_close(dx, torch.tensor([0., 0., 0.5, 0.25], device=device).repeat(16))
     torch.testing.assert_close(seed, torch.zeros_like(seed))
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_reverse_shared_polynomial_columns(dtype, fresh_triton_cache):
+    @triton.jit
+    def project(xp, yp, out0, out1, n, BLOCK: tl.constexpr):
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offsets < n
+        x = tl.load(xp + offsets, mask, other=0.)
+        y = tl.load(yp + offsets, mask, other=0.)
+        a = (2. * x * y - 3. * x * x) * y * x
+        b = (5. * y * x + 7. * x * x) * x * y
+        tl.store(out0 + offsets, a, mask)
+        tl.store(out1 + offsets, b, mask)
+
+    device = triton.runtime.driver.active.get_active_torch_device()
+    x = torch.linspace(-1., 1., 259, device=device, dtype=dtype)
+    y = torch.linspace(0.75, -0.25, 259, device=device, dtype=dtype)
+    g, h = x.cos(), y.sin()
+    saved = g.clone(), h.clone()
+    grad = autodiff(project, fast_math=True, zeroed_grad_args=("xp", "yp"))
+    for _ in range(2):
+        dx, dy = torch.zeros_like(x), torch.zeros_like(y)
+        grad[(3, )](Duplicated(x, dx), Duplicated(y, dy), DuplicatedNoNeed.from_seed(g),
+                    DuplicatedNoNeed.from_seed(h), x.numel(), BLOCK=128)
+        p, q = 2 * g + 5 * h, -3 * g + 7 * h
+        torch.testing.assert_close(dx, 2 * p * x * y**2 + 3 * q * x**2 * y)
+        torch.testing.assert_close(dy, 2 * p * x**2 * y + q * x**3)
+        torch.testing.assert_close((g, h), saved, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA is required")

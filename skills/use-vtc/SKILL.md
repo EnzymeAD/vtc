@@ -89,6 +89,12 @@ the Triton body with `tl.make_tensor_descriptor` before any loop. Check
 `docs/autodiff.rst` at the installed revision before reusing forward outputs,
 omitting buffers or changing numerical options.
 
+With `fast_math=True`, reverse mode can share monomials across FP32
+and FP64 polynomial outputs marked `DuplicatedNoNeed`. Check the
+gradients with independent seeds on each output and representative
+input scales. Keep fast math disabled when regrouping products or sums
+could put intermediate values out of range.
+
 Use `vtc.stop_gradient(x)` inside the kernel when only one use of `x`
 is passive. For a write-only forward output prefer `saved_output_args`.
 For an equivalent, available intermediate use `vtc.saved_value(expr, saved)`
