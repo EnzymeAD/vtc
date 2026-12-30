@@ -9,6 +9,20 @@ from scripts.publish_benchmarks import publish
 
 
 class Publication(unittest.TestCase):
+    def test_auth_only_does_not_write_or_download_data(self):
+        with patch("scripts.publish_benchmarks.request", return_value=b'{"publisher":true}') as request:
+            publish(None, "viewer", "uploader")
+            request.assert_called_once()
+            method, headers = request.call_args.args
+            self.assertEqual(method, "POST")
+            self.assertEqual(headers["X-VTC-Publish-Key"], "uploader")
+            self.assertEqual(headers["OAI-Sites-Authorization"], "Bearer viewer")
+            request.return_value = b"{}"
+            with self.assertRaises(RuntimeError):
+                publish(None, "viewer", "uploader")
+        with self.assertRaises(RuntimeError):
+            publish(None, "viewer", "")
+
     def test_private_publisher_verifies_the_readback(self):
         data = b"[]"
         receipt = json.dumps({"digest": hashlib.sha256(data).hexdigest(), "runs": 1})

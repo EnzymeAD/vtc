@@ -34,11 +34,16 @@ handwritten time by VTC time. Values above 1× favor VTC. The hosted dashboard
 requires access to its private site. The results branch includes the same CI
 data, self-contained HTML and a PNG for repository readers.
 
-Use **VTC benchmarks → Run workflow → refresh** on `main` to republish
-saved measurements without a GPU. **Quick** measures again with the latest
-benchmarks. Clear the `VTC_BENCHMARKS` repository variable to pause GPU runs.
-An Enzyme wheel pin change needs a matching Modal image before the new
-compiler can be measured. A failed run leaves earlier measurements intact.
+Use **VTC benchmarks → Run workflow → auth** on `main` to check access to
+both repositories, Modal and the dashboard without starting a build or GPU
+or changing results. **Refresh** republishes saved measurements. **Quick**
+measures again with the latest benchmarks. Clear the `VTC_BENCHMARKS`
+repository variable to pause GPU runs.
+
+CI reads the Enzyme pin from the pushed VTC commit. If the wheel is missing,
+Modal checks the public Enzyme-JAX tag against the pinned revision and builds
+it on CPU before requesting an H100. The build is limited to two hours,
+16 cores and 64 GiB. A failed run leaves earlier measurements intact.
 
 ## Kernel optimizations
 

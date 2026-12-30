@@ -6,14 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: Measure the H100 quick suite or republish saved results
+        description: Measure H100 (quick), verify credentials (auth) or republish saved results (refresh)
         type: choice
-        options: [quick, refresh]
+        options: [quick, auth, refresh]
         default: quick
 
 # Keep push tips in order, including when several pushes arrive during one measurement.
 concurrency:
-  group: vtc-benchmarks
+  group: ${{ inputs.profile == 'auth' && 'vtc-benchmarks-auth' || 'vtc-benchmarks' }}
   queue: max
 
 permissions:
@@ -21,9 +21,9 @@ permissions:
 
 jobs:
   measure:
-    if: github.repository == 'EnzymeAD/vtc' && github.ref == 'refs/heads/main' && (inputs.profile == 'refresh' || vars.VTC_BENCHMARKS == 'enabled')
+    if: github.repository == 'EnzymeAD/vtc' && github.ref == 'refs/heads/main' && (inputs.profile == 'refresh' || inputs.profile == 'auth' || vars.VTC_BENCHMARKS == 'enabled')
     runs-on: ubuntu-latest
-    timeout-minutes: 22
+    timeout-minutes: 155
     environment: benchmark-source
     permissions:
       contents: read
@@ -45,32 +45,39 @@ jobs:
           path: bench
           ssh-key: ${{ secrets.VTC_BENCH_READ_KEY }}
           persist-credentials: false
+      - name: Verify GitHub identity and Modal access without starting a worker
+        if: inputs.profile == 'auth'
+        env:
+          VTC_MODAL_PROXY: ${{ secrets.VTC_MODAL_PROXY }}
+        run: python3 bench/benchmarks/dashboard/ci.py --compiler compiler --auth-only
       - name: Check reporting before requesting GPU time
+        if: inputs.profile != 'auth'
         run: |
           python3 -m venv "$RUNNER_TEMP/render"
           "$RUNNER_TEMP/render/bin/python" -m pip install playwright==1.66.1
           "$RUNNER_TEMP/render/bin/python" -m unittest discover -s bench/benchmarks/dashboard
           "$RUNNER_TEMP/render/bin/python" bench/benchmarks/dashboard/check_browser.py
       - name: Check out the six public benchmark dependencies at their pinned commits
-        if: inputs.profile != 'refresh'
+        if: inputs.profile != 'refresh' && inputs.profile != 'auth'
         working-directory: bench
         run: |
           git remote set-url origin https://github.com/vimarsh6739/vtc-bench.git
           git submodule update --init --depth 1 --jobs 4 -- liger-ref liger-vtc nemo-ref nemo-vtc \
             reward-hacking-propensity-ref reward-hacking-propensity-vtc
       - name: Measure the pushed VTC checkout on Modal H100
-        if: inputs.profile != 'refresh'
+        if: inputs.profile != 'refresh' && inputs.profile != 'auth'
         env:
           VTC_MODAL_PROXY: ${{ secrets.VTC_MODAL_PROXY }}
         run: python3 bench/benchmarks/dashboard/ci.py --compiler compiler --out raw
       - name: Retain native reports and failure diagnostics
-        if: always() && inputs.profile != 'refresh'
+        if: always() && inputs.profile != 'refresh' && inputs.profile != 'auth'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: raw-${{ github.run_attempt }}
           path: raw/
           retention-days: 30
       - name: Merge the measured commit into history and export PNG
+        if: inputs.profile != 'auth'
         env:
           REFRESH: ${{ inputs.profile == 'refresh' }}
         run: |
@@ -80,6 +87,7 @@ jobs:
           if [[ "$REFRESH" != true ]]; then inputs+=(raw/run.json); fi
           "$RUNNER_TEMP/render/bin/python" bench/benchmarks/dashboard/build.py "${inputs[@]}" --site site --png
       - name: Save the self-contained dashboard
+        if: inputs.profile != 'auth'
         id: site
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -87,7 +95,23 @@ jobs:
           path: site/
           if-no-files-found: error
 
+  check-publisher:
+    if: github.repository == 'EnzymeAD/vtc' && github.ref == 'refs/heads/main' && inputs.profile == 'auth'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: benchmark-dashboard
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify dashboard access and publishing key without writing data
+        env:
+          VTC_SITE_TOKEN: ${{ secrets.VTC_SITE_TOKEN }}
+          VTC_PUBLISH_KEY: ${{ secrets.VTC_PUBLISH_KEY }}
+        run: python3 -I scripts/publish_benchmarks.py --auth-only
+
   publish:
+    if: inputs.profile != 'auth'
     needs: measure
     runs-on: ubuntu-latest
     timeout-minutes: 5
