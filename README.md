@@ -23,6 +23,23 @@ It makes no package changes. For repeated use, copy the
 
 [Install manually](#install) · [PyTorch example](examples/torch_square.py) · [Raw launches](docs/autodiff.rst)
 
+## Performance history
+
+[Time by commit](https://vtc-bench.modal-2150.chatgpt.site/) · [Speedup figure](https://vtc-bench.modal-2150.chatgpt.site/#speedups) · [Repository copy and offline HTML](https://github.com/EnzymeAD/vtc/tree/benchmark-results) · [Actions runs](https://github.com/EnzymeAD/vtc/actions/workflows/benchmarks.yml)
+
+Each push to `main` measures its tip against the then-current
+[vtc-bench](https://github.com/vimarsh6739/vtc-bench/tree/main/benchmarks/dashboard)
+quick suite on a Modal H100. Charts record both Git commits. Speedup divides
+handwritten time by VTC time. Values above 1× favor VTC. The hosted dashboard
+requires access to its private site. The results branch includes the same CI
+data, self-contained HTML and a PNG for repository readers.
+
+Use **VTC benchmarks → Run workflow → refresh** on `main` to republish
+saved measurements without a GPU. **Quick** measures again with the latest
+benchmarks. Clear the `VTC_BENCHMARKS` repository variable to pause GPU runs.
+An Enzyme wheel pin change needs a matching Modal image before the new
+compiler can be measured. A failed run leaves earlier measurements intact.
+
 ## Kernel optimizations
 
 Both [default pipelines](docs/autodiff.rst#choosing-the-ad-pass-pipeline) run
