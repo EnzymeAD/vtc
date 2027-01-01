@@ -841,13 +841,18 @@ views into one packed allocation, VTC keeps their saved tiles. See
   is disabled with ``strong_zero=True``.
 
   In reverse mode with CUDA gradient information, ``fast_math=True`` also
-  lets ``TensorCoreReduce`` round a loop-carried FP32 multiplicand at an
-  individual gradient dot. For example, if ``W`` is FP16, a rounded product
-  ``fp16(dot(dH, fp32(W)))`` can use ``fp16(dot(fp16(dH), W))``. The same
-  rule applies with the operands reversed or with BF16. The product still
-  accumulates in FP32. Other uses of ``dH``, including its use as a dot
-  accumulator, keep the original FP32 value. Check that the input range
-  tolerates the extra rounding.
+  lets ``TensorCoreReduce`` round an FP32 multiplicand carried by a loop
+  or computed in its body. For example, given ``dO = dout * gate`` and a
+  BF16 tile ``V``, a gradient dot ``bf16(dot(dO, fp32(V)))`` can use
+  ``bf16(dot(bf16(dO), V))``. The same rule applies with the operands
+  reversed or with FP16. The only use of the FP32 result must be the
+  conversion back to the tile's type. The rounded product must feed a
+  gradient addition, possibly through a later loop iteration.
+
+  The dot accumulates in FP32. Other uses of ``dO``, including its use
+  as an accumulator, keep the original FP32 value. The extra rounding
+  can underflow or overflow, especially with FP16. Check the range of
+  the multiplicand and the accuracy of the resulting gradients.
 
   With the same option, a rounded gradient dot can also use FP16 or BF16
   inputs when one is promoted and then negated. For example, given FP16

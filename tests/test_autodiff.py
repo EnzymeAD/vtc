@@ -2430,6 +2430,50 @@ def test_reverse_atomic_dot_reduction(fresh_triton_cache):
 @pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("fast_math", [False, True])
+def test_gated_dot_loop(dtype, fast_math, fresh_triton_cache):
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("Requires SM80 or later")
+
+    @triton.jit
+    def gated(x, v, gate, out):
+        i = tl.arange(0, 32)
+        tile = i[:, None] * 32 + i[None, :]
+        w = tl.load(v + tile)
+        for t in range(3):
+            offset = t * 1024 + tile
+            q = tl.load(x + offset) * 0.5
+            g = tl.load(gate + offset)
+            y = tl.dot(q.to(w.dtype), w, input_precision="ieee")
+            tl.store(out + offset, y * g)
+
+    torch.manual_seed(42)
+    x = torch.randn((3, 32, 32), device="cuda")
+    gate = torch.randn_like(x)
+    # One nonzero per row isolates rounding of the gated seed from
+    # differences in FP32 summation order between CUDA and tensor cores.
+    v = torch.eye(32, device="cuda", dtype=dtype).roll(1, 1) * 1.5
+    dx = torch.zeros_like(x)
+    seed = torch.randn_like(x)
+    before = seed.clone()
+    compiled = autodiff(gated, fast_math=fast_math)[(1,)](
+        Duplicated(x, dx), Const(v), Const(gate), DuplicatedNoNeed.from_seed(seed)
+    )
+    ttir = compiled.asm["ttir"]
+    low = "bf16" if dtype == torch.bfloat16 else "f16"
+    assert ttir.count(f"tensor<32x32x{low}> * tensor<32x32x{low}> -> tensor<32x32xf32>") == int(fast_math)
+    assert ttir.count("tensor<32x32xf32> * tensor<32x32xf32>") == 1 - fast_math
+    adjoint = before * gate
+    if fast_math:
+        adjoint = adjoint.to(dtype)
+    expected = (adjoint.double() @ v.double().T).to(dtype).float() * 0.5
+    torch.testing.assert_close(dx, expected, rtol=0, atol=0)
+    assert torch.equal(seed, before)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(not _has_enzyme(), reason="Enzyme-JAX is required for Triton autodiff")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("fast_math", [False, True])
 @pytest.mark.parametrize("masked", [False, True])
 def test_paired_dot_seed(dtype, fast_math, masked, fresh_triton_cache):
     if torch.cuda.get_device_capability()[0] < 8:
